@@ -2,6 +2,8 @@ package server
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -1167,5 +1169,224 @@ func TestCustomHandleAndHandleFunc(t *testing.T) {
 	app.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, "/_gox/client.js", nil))
 	if recJS.Code != http.StatusOK || !strings.Contains(recJS.Body.String(), "morphRoot") {
 		t.Fatalf("/_gox/client.js failed alongside custom handlers: code=%d", recJS.Code)
+	}
+}
+
+func gunzipTestBody(t *testing.T, data []byte) []byte {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	out, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("read gzip body: %v", err)
+	}
+	return out
+}
+
+func varyHasAcceptEncoding(h http.Header) bool {
+	for _, v := range h.Values("Vary") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "Accept-Encoding") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestClientJSETagAndGzip(t *testing.T) {
+	app := New("Test", func(ctx *goxrt.Context) goxrt.Component {
+		return &counterTestComp{ctx: ctx}
+	})
+	get := func(method string, hdr map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/_gox/client.js", nil)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		return rec
+	}
+
+	plain := get(http.MethodGet, nil)
+	etag := plain.Header().Get("ETag")
+	if plain.Code != http.StatusOK || !bytes.Equal(plain.Body.Bytes(), clientJS) {
+		t.Fatalf("plain client.js: status=%d len=%d", plain.Code, plain.Body.Len())
+	}
+	if len(etag) < 3 || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) {
+		t.Fatalf("expected a quoted strong ETag, got %q", etag)
+	}
+	if ce := plain.Header().Get("Content-Encoding"); ce != "" {
+		t.Fatalf("unexpected Content-Encoding %q without Accept-Encoding", ce)
+	}
+	if !varyHasAcceptEncoding(plain.Header()) {
+		t.Fatalf("expected Vary: Accept-Encoding, got %q", plain.Header().Values("Vary"))
+	}
+	if cc := plain.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("Cache-Control = %q, want no-cache", cc)
+	}
+	if again := get(http.MethodGet, nil).Header().Get("ETag"); again != etag {
+		t.Fatalf("ETag not stable: %q vs %q", etag, again)
+	}
+
+	for _, inm := range []string{etag, "W/" + etag, `"other", ` + etag, "*"} {
+		rec := get(http.MethodGet, map[string]string{"If-None-Match": inm})
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+			t.Fatalf("If-None-Match %q: status=%d len=%d, want 304 with empty body", inm, rec.Code, rec.Body.Len())
+		}
+		if rec.Header().Get("ETag") != etag {
+			t.Fatalf("If-None-Match %q: 304 ETag = %q, want %q", inm, rec.Header().Get("ETag"), etag)
+		}
+	}
+	for _, inm := range []string{`"other"`, `""`, strings.Trim(etag, `"`)} {
+		if rec := get(http.MethodGet, map[string]string{"If-None-Match": inm}); rec.Code != http.StatusOK {
+			t.Fatalf("If-None-Match %q: status=%d, want 200", inm, rec.Code)
+		}
+	}
+
+	gz := get(http.MethodGet, map[string]string{"Accept-Encoding": "gzip"})
+	gzTag := gz.Header().Get("ETag")
+	if gz.Code != http.StatusOK || gz.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("gzip client.js: status=%d Content-Encoding=%q", gz.Code, gz.Header().Get("Content-Encoding"))
+	}
+	if gz.Body.Len() >= len(clientJS) {
+		t.Fatalf("gzip body (%d bytes) not smaller than client.js (%d bytes)", gz.Body.Len(), len(clientJS))
+	}
+	if !bytes.Equal(gunzipTestBody(t, gz.Body.Bytes()), clientJS) {
+		t.Fatalf("gunzipped client.js does not match the embedded file")
+	}
+	if !varyHasAcceptEncoding(gz.Header()) {
+		t.Fatalf("expected Vary: Accept-Encoding on gzip response")
+	}
+	if gzTag == "" || gzTag == etag {
+		t.Fatalf("gzip ETag %q must differ from identity ETag %q", gzTag, etag)
+	}
+	if rec := get(http.MethodGet, map[string]string{"Accept-Encoding": "gzip", "If-None-Match": gzTag}); rec.Code != http.StatusNotModified {
+		t.Fatalf("gzip If-None-Match: status=%d, want 304", rec.Code)
+	}
+
+	head := get(http.MethodHead, map[string]string{"Accept-Encoding": "gzip"})
+	if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("ETag") != gzTag {
+		t.Fatalf("HEAD client.js: status=%d len=%d etag=%q", head.Code, head.Body.Len(), head.Header().Get("ETag"))
+	}
+
+	for ae, want := range map[string]bool{
+		"gzip":                true,
+		"GZIP":                true,
+		"x-gzip":              true,
+		"deflate, gzip;q=0.5": true,
+		"br , gzip ; q=1.0":   true,
+		"*":                   true,
+		"gzip;q=0":            false,
+		"gzip;q=0.000":        false,
+		"gzip;q=0, *":         false,
+		"*;q=0":               false,
+		"identity":            false,
+		"br, deflate":         false,
+		"gzipfoo":             false,
+		"gzip;q=abc":          false,
+		"":                    false,
+	} {
+		rec := get(http.MethodGet, map[string]string{"Accept-Encoding": ae})
+		got := rec.Header().Get("Content-Encoding") == "gzip"
+		if got != want {
+			t.Fatalf("Accept-Encoding %q: gzip=%v, want %v", ae, got, want)
+		}
+		if !varyHasAcceptEncoding(rec.Header()) {
+			t.Fatalf("Accept-Encoding %q: missing Vary: Accept-Encoding", ae)
+		}
+	}
+}
+
+func TestSSRGzipAndUnaffectedRoutes(t *testing.T) {
+	app := New("Test", func(ctx *goxrt.Context) goxrt.Component {
+		return &counterTestComp{ctx: ctx, count: 7, label: "Zip"}
+	})
+	app.StaticFS = fstest.MapFS{
+		"robots.txt": &fstest.MapFile{Data: []byte("User-agent: *\n")},
+	}
+
+	plainRec := httptest.NewRecorder()
+	app.ServeHTTP(plainRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if plainRec.Header().Get("Content-Encoding") != "" || !strings.Contains(plainRec.Body.String(), "<span>Zip:7</span>") {
+		t.Fatalf("plain SSR: Content-Encoding=%q body=%s", plainRec.Header().Get("Content-Encoding"), plainRec.Body.String())
+	}
+	if !varyHasAcceptEncoding(plainRec.Header()) {
+		t.Fatalf("plain SSR: expected Vary: Accept-Encoding")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	gzRec := httptest.NewRecorder()
+	app.ServeHTTP(gzRec, req)
+	if gzRec.Code != http.StatusOK || gzRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("gzip SSR: status=%d Content-Encoding=%q", gzRec.Code, gzRec.Header().Get("Content-Encoding"))
+	}
+	if !varyHasAcceptEncoding(gzRec.Header()) || gzRec.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("gzip SSR headers: %v", gzRec.Header())
+	}
+	if got := string(gunzipTestBody(t, gzRec.Body.Bytes())); got != plainRec.Body.String() {
+		t.Fatalf("gunzipped SSR differs from plain SSR:\n%s\n---\n%s", got, plainRec.Body.String())
+	}
+
+	// Static files keep their existing (uncompressed) serving path.
+	staticReq := httptest.NewRequest(http.MethodGet, "/robots.txt", nil)
+	staticReq.Header.Set("Accept-Encoding", "gzip")
+	staticRec := httptest.NewRecorder()
+	app.ServeHTTP(staticRec, staticReq)
+	if staticRec.Code != http.StatusOK || staticRec.Header().Get("Content-Encoding") != "" || staticRec.Body.String() != "User-agent: *\n" {
+		t.Fatalf("static file changed: status=%d Content-Encoding=%q body=%q", staticRec.Code, staticRec.Header().Get("Content-Encoding"), staticRec.Body.String())
+	}
+
+	// Real HTTP round trips: Go's transport asks for gzip and transparently decodes it.
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+	for _, p := range []string{"/", "/_gox/client.js"} {
+		resp, err := http.Get(ts.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !resp.Uncompressed {
+			t.Fatalf("GET %s: status=%d uncompressed=%v", p, resp.StatusCode, resp.Uncompressed)
+		}
+		if p == "/" && !strings.Contains(string(body), "<span>Zip:7</span>") {
+			t.Fatalf("GET / over HTTP: unexpected body %s", body)
+		}
+		if p == "/_gox/client.js" && !bytes.Equal(body, clientJS) {
+			t.Fatalf("GET /_gox/client.js over HTTP: body mismatch")
+		}
+	}
+
+	// WebSocket upgrade with Accept-Encoding: gzip still switches protocols uncompressed.
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "GET /_gox/ws HTTP/1.1\r\nHost: %s\r\nAccept-Encoding: gzip\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", strings.TrimPrefix(ts.URL, "http://"))
+	br := bufio.NewReader(conn)
+	status, _ := br.ReadString('\n')
+	if !strings.Contains(status, "101") {
+		t.Fatalf("WebSocket upgrade with Accept-Encoding: gzip: got %q", status)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read header: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+		if strings.HasPrefix(strings.ToLower(line), "content-encoding:") {
+			t.Fatalf("WebSocket upgrade must not set Content-Encoding: %q", line)
+		}
+	}
+	msg := readTestWSMessage(t, br)
+	if msg.Type == "" {
+		t.Fatalf("expected a readable WebSocket frame after upgrade, got %+v", msg)
 	}
 }

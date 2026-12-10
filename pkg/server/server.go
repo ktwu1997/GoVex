@@ -2,8 +2,11 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +19,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +32,63 @@ import (
 
 //go:embed client.js
 var clientJS []byte
+
+// clientJSETag, clientJSGzip and clientJSGzipETag are computed once so that
+// /_gox/client.js revalidation and compression cost nothing per request.
+var (
+	clientJSETag     = clientJSHashETag("")
+	clientJSGzip     = gzipBytes(clientJS)
+	clientJSGzipETag = clientJSHashETag("-gzip")
+)
+
+func clientJSHashETag(suffix string) string {
+	sum := sha256.Sum256(clientJS)
+	return `"` + hex.EncodeToString(sum[:16]) + suffix + `"`
+}
+
+func gzipBytes(data []byte) []byte {
+	var buf bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	_, _ = zw.Write(data)
+	_ = zw.Close()
+	return buf.Bytes()
+}
+
+var gzipWriterPool = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
+
+// acceptsGzip reports whether the request's Accept-Encoding allows a gzip response.
+// An explicit gzip (or x-gzip) entry wins over "*"; a q-value of 0 or an
+// unparsable q-value refuses the coding.
+func acceptsGzip(r *http.Request) bool {
+	gzipQ, starQ := -1.0, -1.0
+	for _, line := range r.Header.Values("Accept-Encoding") {
+		for _, item := range strings.Split(line, ",") {
+			coding, params, _ := strings.Cut(item, ";")
+			coding = strings.ToLower(strings.TrimSpace(coding))
+			q := 1.0
+			for _, param := range strings.Split(params, ";") {
+				name, value, ok := strings.Cut(param, "=")
+				if ok && strings.EqualFold(strings.TrimSpace(name), "q") {
+					parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+					if err != nil || parsed < 0 || parsed > 1 {
+						parsed = 0
+					}
+					q = parsed
+				}
+			}
+			switch coding {
+			case "gzip", "x-gzip":
+				gzipQ = q
+			case "*":
+				starQ = q
+			}
+		}
+	}
+	if gzipQ >= 0 {
+		return gzipQ > 0
+	}
+	return starQ > 0
+}
 
 // ComponentFactory creates a fresh component instance bound to a runtime Context.
 type ComponentFactory func(ctx *goxrt.Context) goxrt.Component
@@ -267,9 +328,18 @@ func (a *App) ListenAndServe(addr string) error {
 }
 
 func (a *App) handleClientJS(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(clientJS)
+	h := w.Header()
+	h.Set("Content-Type", "application/javascript; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Add("Vary", "Accept-Encoding")
+	body, etag := clientJS, clientJSETag
+	if acceptsGzip(r) {
+		h.Set("Content-Encoding", "gzip")
+		body, etag = clientJSGzip, clientJSGzipETag
+	}
+	h.Set("ETag", etag)
+	// ServeContent answers If-None-Match with 304 and handles HEAD and Range.
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 }
 
 func (a *App) tryServeStatic(w http.ResponseWriter, r *http.Request) bool {
@@ -394,8 +464,22 @@ func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Add("Vary", "Accept-Encoding")
+	var out io.Writer = w
+	if acceptsGzip(r) && w.Header().Get("Content-Encoding") == "" {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Del("Content-Length")
+		zw := gzipWriterPool.Get().(*gzip.Writer)
+		zw.Reset(w)
+		defer func() {
+			_ = zw.Close()
+			zw.Reset(io.Discard)
+			gzipWriterPool.Put(zw)
+		}()
+		out = zw
+	}
 	w.WriteHeader(status)
-	fmt.Fprintf(w, `<!DOCTYPE html>
+	fmt.Fprintf(out, `<!DOCTYPE html>
 <html lang="%s">
 <head>
   <meta charset="utf-8" />

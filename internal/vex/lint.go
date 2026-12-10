@@ -11,18 +11,19 @@ import (
 )
 
 // Lint inspects a parsed .gox AST for non-fatal warnings (such as W033: stale derived state,
-// and W034-W036: HTML/router accessibility checks).
+// and W034-W038: HTML/router accessibility checks).
 func Lint(file *parser.File, opts Options) diag.List {
 	if file == nil {
 		return nil
 	}
 	var warnings diag.List
 	fileName := diagFileName(file, opts)
-	routerAlias := detectRouterImportAlias(file)
+	a11y := a11yContext{routerAlias: detectRouterImportAlias(file)}
+	a11y.collectLabelTargets(file)
 
 	for _, comp := range file.Components {
 		warnings = append(warnings, lintStaleDerived(comp, fileName)...)
-		warnings = append(warnings, lintComponentA11y(comp, fileName, routerAlias)...)
+		warnings = append(warnings, lintComponentA11y(comp, fileName, a11y)...)
 	}
 
 	return warnings
@@ -87,22 +88,94 @@ func detectRouterImportAlias(file *parser.File) string {
 	return ""
 }
 
-func lintComponentA11y(comp *parser.Component, fileName, routerAlias string) diag.List {
+// a11yContext carries file-wide facts that element-level accessibility checks need.
+type a11yContext struct {
+	routerAlias string
+	// labelFor holds every static <label for="..."> target in the file.
+	labelFor map[string]bool
+	// dynamicLabelFor is true when some <label> has a for={expr} target.
+	dynamicLabelFor bool
+}
+
+func (c *a11yContext) collectLabelTargets(file *parser.File) {
+	var visit func(node parser.Node)
+	visit = func(node parser.Node) {
+		switch n := node.(type) {
+		case *parser.ElementNode:
+			if !n.IsComponent && strings.EqualFold(n.Tag, "label") {
+				if forAttr, ok := findAttr(n, "for"); ok {
+					switch forAttr.Kind {
+					case parser.AttrString:
+						if c.labelFor == nil {
+							c.labelFor = make(map[string]bool)
+						}
+						c.labelFor[strings.TrimSpace(forAttr.Value)] = true
+					case parser.AttrExpr:
+						c.dynamicLabelFor = true
+					}
+				}
+			}
+			for _, child := range n.Children {
+				visit(child)
+			}
+		case *parser.GoBlockNode:
+			for _, seg := range n.Segments {
+				if seg.Element != nil {
+					visit(seg.Element)
+				}
+			}
+		}
+	}
+	for _, comp := range file.Components {
+		if comp == nil {
+			continue
+		}
+		if comp.View != nil {
+			visit(comp.View)
+		}
+		for _, er := range comp.EarlyReturns {
+			if er.View != nil {
+				visit(er.View)
+			}
+		}
+	}
+}
+
+// labelledByID reports whether a <label for="..."> in the file can point at el's id.
+// A dynamic id or a dynamic for target counts as a possible match, so it never warns.
+func (c a11yContext) labelledByID(el *parser.ElementNode) bool {
+	idAttr, ok := findAttr(el, "id")
+	if !ok {
+		return false
+	}
+	switch idAttr.Kind {
+	case parser.AttrString:
+		id := strings.TrimSpace(idAttr.Value)
+		return id != "" && (c.labelFor[id] || c.dynamicLabelFor)
+	case parser.AttrExpr:
+		return len(c.labelFor) > 0 || c.dynamicLabelFor
+	default:
+		return false
+	}
+}
+
+func lintComponentA11y(comp *parser.Component, fileName string, a11y a11yContext) diag.List {
 	if comp == nil {
 		return nil
 	}
 	var warnings diag.List
-	var walk func(node parser.Node, fallbackLine int)
-	walk = func(node parser.Node, fallbackLine int) {
+	var walk func(node parser.Node, fallbackLine int, inLabel bool)
+	walk = func(node parser.Node, fallbackLine int, inLabel bool) {
 		switch n := node.(type) {
 		case *parser.ElementNode:
-			warnings = append(warnings, lintElementA11y(n, fileName, fallbackLine, routerAlias)...)
+			warnings = append(warnings, lintElementA11y(n, fileName, fallbackLine, inLabel, a11y)...)
 			nextFallback := fallbackLine
 			if n.Line > 0 {
 				nextFallback = n.Line
 			}
+			childInLabel := inLabel || (!n.IsComponent && strings.EqualFold(n.Tag, "label"))
 			for _, child := range n.Children {
-				walk(child, nextFallback)
+				walk(child, nextFallback, childInLabel)
 			}
 		case *parser.GoBlockNode:
 			nextFallback := fallbackLine
@@ -111,14 +184,14 @@ func lintComponentA11y(comp *parser.Component, fileName, routerAlias string) dia
 			}
 			for _, seg := range n.Segments {
 				if seg.Element != nil {
-					walk(seg.Element, nextFallback)
+					walk(seg.Element, nextFallback, inLabel)
 				}
 			}
 		}
 	}
 
 	if comp.View != nil {
-		walk(comp.View, comp.Line)
+		walk(comp.View, comp.Line, false)
 	}
 	for _, er := range comp.EarlyReturns {
 		if er.View != nil {
@@ -126,13 +199,14 @@ func lintComponentA11y(comp *parser.Component, fileName, routerAlias string) dia
 			if erLine <= 0 {
 				erLine = comp.Line
 			}
-			walk(er.View, erLine)
+			walk(er.View, erLine, false)
 		}
 	}
 	return warnings
 }
 
-func lintElementA11y(el *parser.ElementNode, fileName string, fallbackLine int, routerAlias string) diag.List {
+func lintElementA11y(el *parser.ElementNode, fileName string, fallbackLine int, inLabel bool, a11y a11yContext) diag.List {
+	routerAlias := a11y.routerAlias
 	line := el.Line
 	if line <= 0 {
 		line = fallbackLine
@@ -243,6 +317,47 @@ func lintElementA11y(el *parser.ElementNode, fileName string, fallbackLine int, 
 		return warnings
 	}
 
+	// W037: form fields need an accessible name
+	if !el.IsComponent && isFormFieldTag(el.Tag) {
+		if needsAccessibleName(el) && !inLabel && !hasAccessibleNameAttr(el) && !a11y.labelledByID(el) {
+			warnings = append(warnings, diag.Diagnostic{
+				File:     fileName,
+				Line:     line,
+				Code:     "W037",
+				Severity: diag.Warning,
+				Message:  fmt.Sprintf("<%s> element has no accessible name", strings.ToLower(el.Tag)),
+				Hints:    []string{`wrap it in <label>, point a <label for="..."> at its id, or add aria-label, aria-labelledby, or title`},
+			})
+		}
+		return warnings
+	}
+
+	// W038: clickable <div>/<span> needs a role and tabindex
+	if !el.IsComponent && (strings.EqualFold(el.Tag, "div") || strings.EqualFold(el.Tag, "span")) && hasAttr(el, "onclick") {
+		hasRole := hasInteractiveRole(el)
+		hasTabIndex := hasNonEmptyAttr(el, "tabindex")
+		var missing string
+		switch {
+		case !hasRole && !hasTabIndex:
+			missing = "a role or tabindex"
+		case !hasRole:
+			missing = "an interactive role"
+		case !hasTabIndex:
+			missing = "a tabindex"
+		}
+		if missing != "" {
+			warnings = append(warnings, diag.Diagnostic{
+				File:     fileName,
+				Line:     line,
+				Code:     "W038",
+				Severity: diag.Warning,
+				Message:  fmt.Sprintf("<%s> element has an onClick handler without %s", strings.ToLower(el.Tag), missing),
+				Hints:    []string{`use <button type="button" onClick={...}>, or add role="button" and tabindex="0" so keyboard and screen reader users can reach it`},
+			})
+		}
+		return warnings
+	}
+
 	// W036: <router.Link> to/onClick checks
 	if isRouterLinkTag(el.Tag, routerAlias) {
 		toAttr, hasTo := findAttr(el, "to")
@@ -304,6 +419,69 @@ func findAttr(el *parser.ElementNode, name string) (parser.Attr, bool) {
 func hasAttr(el *parser.ElementNode, name string) bool {
 	_, ok := findAttr(el, name)
 	return ok
+}
+
+// hasNonEmptyAttr reports whether el has the attribute with a non-blank string or any expression value.
+func hasNonEmptyAttr(el *parser.ElementNode, name string) bool {
+	attr, ok := findAttr(el, name)
+	if !ok {
+		return false
+	}
+	switch attr.Kind {
+	case parser.AttrString:
+		return strings.TrimSpace(attr.Value) != ""
+	case parser.AttrExpr, parser.AttrJS:
+		return true
+	default:
+		return false
+	}
+}
+
+func isFormFieldTag(tag string) bool {
+	return strings.EqualFold(tag, "input") || strings.EqualFold(tag, "select") || strings.EqualFold(tag, "textarea")
+}
+
+// needsAccessibleName reports whether a form field needs a label. Hidden inputs are not
+// rendered, button-like inputs take their name from value/alt, and a dynamic type is unknown.
+func needsAccessibleName(el *parser.ElementNode) bool {
+	if !strings.EqualFold(el.Tag, "input") {
+		return true
+	}
+	typeAttr, ok := findAttr(el, "type")
+	if !ok {
+		return true
+	}
+	switch typeAttr.Kind {
+	case parser.AttrString:
+		switch strings.ToLower(strings.TrimSpace(typeAttr.Value)) {
+		case "hidden", "submit", "reset", "button", "image":
+			return false
+		}
+		return true
+	case parser.AttrBool:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasAccessibleNameAttr(el *parser.ElementNode) bool {
+	return hasNonEmptyAttr(el, "aria-label") || hasNonEmptyAttr(el, "aria-labelledby") || hasNonEmptyAttr(el, "title")
+}
+
+func hasInteractiveRole(el *parser.ElementNode) bool {
+	if !hasNonEmptyAttr(el, "role") {
+		return false
+	}
+	role, _ := findAttr(el, "role")
+	if role.Kind != parser.AttrString {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(role.Value)) {
+	case "presentation", "none":
+		return false
+	}
+	return true
 }
 
 func isValidNavTarget(attr parser.Attr) bool {

@@ -1044,6 +1044,71 @@ export component App() {
 		})
 	})
 
+	t.Run("W037_unlabelled_form_fields_normal_goblock_and_early_return", func(t *testing.T) {
+		src := `mod app
+
+export component App(show bool, fields []string) {
+	if show {
+		return <textarea rows="3"></textarea>
+	}
+	return (
+		<form>
+			<input placeholder="Name" />
+			<input type="email" aria-label="" />
+			<select><option value="a">A</option></select>
+			<label>Name</label>
+			<input type="TEXT" title="   " />
+			@go(for _, f := range fields { <input name={f} /> })
+			<span><input id="orphan" /></span>
+		</form>
+	)
+}
+`
+		assertWarnings(t, src, []struct {
+			code string
+			line int
+		}{
+			{"W037", 9},
+			{"W037", 10},
+			{"W037", 11},
+			{"W037", 13},
+			{"W037", 14},
+			{"W037", 15},
+			{"W037", 5},
+		})
+	})
+
+	t.Run("W038_clickable_div_span_without_role_or_tabindex", func(t *testing.T) {
+		src := `mod app
+
+export component App(items []string) {
+	if len(items) == 0 {
+		return <div onClick={() => {}}>Empty</div>
+	}
+	return (
+		<section>
+			<div onClick={() => {}}>Plain</div>
+			<span role="button" onClick={() => {}}>Role only</span>
+			<div tabindex="0" onClick={@js(console.log(1))}>Tabindex only</div>
+			<span role="presentation" tabindex="0" onClick={() => {}}>Presentation</span>
+			@go(for _, it := range items { <span onClick={() => {}}>{it}</span> })
+		</section>
+	)
+}
+`
+		assertWarnings(t, src, []struct {
+			code string
+			line int
+		}{
+			{"W038", 9},
+			{"W038", 10},
+			{"W038", 11},
+			{"W038", 12},
+			{"W038", 13},
+			{"W038", 5},
+		})
+	})
+
 	t.Run("zero_false_positives_on_valid_accessible_markup", func(t *testing.T) {
 		src := `mod app
 
@@ -1071,6 +1136,29 @@ export component App(desc string, kind string, url string, id string) {
 			<router.Link to="/about">About</router.Link>
 			<router.Link to={"/u/" + id}>User</router.Link>
 			<Button>Hi</Button>
+			<label>Name <input bind={desc} /></label>
+			<label><span>Email</span><span><input type="email" /></span></label>
+			<label>@go(for _, k := range []string{kind} { <input name={k} /> })</label>
+			<label><select><option>A</option></select></label>
+			<input aria-label="Search" />
+			<input aria-labelledby="search-heading" />
+			<textarea title="Notes"></textarea>
+			<select aria-label={desc}><option>A</option></select>
+			<input type="hidden" name="csrf" value="x" />
+			<input type="HIDDEN" name="token" />
+			<input type="submit" value="Send" />
+			<input type="reset" />
+			<input type="button" value="Go" />
+			<input type="image" src="/go.png" alt="Go" />
+			<input type={kind} />
+			<label for="email">Email</label>
+			<input id="email" type="email" />
+			<label for={id}>Dynamic</label>
+			<input id={id} />
+			<div role="button" tabindex="0" onClick={() => {}}>Div button</div>
+			<span role="link" tabIndex="-1" onClick={@js(console.log(1))}>Span link</span>
+			<div>No handler</div>
+			<span class="badge">Static</span>
 		</div>
 	)
 }

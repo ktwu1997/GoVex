@@ -1030,6 +1030,68 @@ export component App() {
 	}
 }
 
+func TestAccessibilityDiagnosticsW037W038(t *testing.T) {
+	appPath := filepath.Join(t.TempDir(), "App.gox")
+
+	badSrc := `mod app
+
+export component App(tags []string) {
+	if len(tags) == 0 {
+		return <textarea></textarea>
+	}
+	return (
+		<div>
+			<input placeholder="Search" />
+			<select><option>A</option></select>
+			@go(for _, tag := range tags { <span onClick={() => {}}>{tag}</span> })
+			<div onClick={() => {}}>Open</div>
+		</div>
+	)
+}
+`
+	diags := ValidateDocument(appPath, badSrc)
+	want := []struct {
+		code string
+		line int
+	}{
+		{"W037", 9},
+		{"W037", 10},
+		{"W038", 11},
+		{"W038", 12},
+		{"W037", 5},
+	}
+	if len(diags) != len(want) {
+		t.Fatalf("expected %d a11y diagnostics, got %d: %+v", len(want), len(diags), diags)
+	}
+	for i, d := range diags {
+		if d.Severity != diag.Warning {
+			t.Errorf("diag[%d] severity = %v, want Warning", i, d.Severity)
+		}
+		if d.Code != want[i].code || d.Line != want[i].line {
+			t.Errorf("diag[%d] = (%s, line %d), want (%s, line %d)", i, d.Code, d.Line, want[i].code, want[i].line)
+		}
+	}
+
+	validSrc := `mod app
+
+export component App() {
+	return (
+		<div>
+			<label>Search <input type="search" /></label>
+			<input aria-label="Quantity" type="number" />
+			<label for="notes">Notes</label>
+			<textarea id="notes"></textarea>
+			<input type="hidden" name="csrf" value="x" />
+			<div role="button" tabindex="0" onClick={() => {}}>Open</div>
+		</div>
+	)
+}
+`
+	if cleanDiags := ValidateDocument(appPath, validSrc); len(cleanDiags) != 0 {
+		t.Fatalf("expected 0 diagnostics for valid accessible markup, got: %+v", cleanDiags)
+	}
+}
+
 func TestFlowShadowGoAndCompletions(t *testing.T) {
 	src := `mod app
 

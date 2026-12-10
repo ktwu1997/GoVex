@@ -264,7 +264,7 @@ GoVex is **early-stage and experimental**. APIs and syntax may evolve based on r
 - `@go`, `@js` and `@style` boundaries
 - `govex/styles`: typed styles with breakpoints, `Hover`/`Focus`/`Dark` states and layout helpers
 - Multi-file apps through `_mod.gox`, with ordinary Go packages as services and theme modules
-- Compiler diagnostics, including `W033` stale derived warnings and `W034`-`W036` accessibility lint checks
+- Compiler diagnostics, including `W033` stale derived warnings and `W034`-`W038` accessibility lint checks
 - [In-memory component tests](docs/testing-components.md) for rendered HTML, styles, bound inputs, and handlers
 - LSP and a VS Code extension
 - Multi-page SPA/SSR routing (`_app.gox`, `govex/router`) with persistent layouts, page transitions (`none`, `fade`, `slide`), dynamic params, `mod __route__` sub-routers, Go route guards, `<head>` config, static assets, `data-gox-state` connection tracking, and jittered WebSocket reconnects

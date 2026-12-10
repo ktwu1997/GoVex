@@ -175,3 +175,5 @@ Vex and the LSP emit structured diagnostics across `.gox` and `_mod.gox` files:
 | `W034` | Warning | `<img>` element is missing an `alt` attribute (`alt=""` is allowed for decorative images). |
 | `W035` | Warning | `<button>` element is missing or has an invalid `type` attribute (`button`, `submit`, or `reset`). |
 | `W036` | Warning | `<a>` or `<router.Link>` has an interactive `onClick` handler without a valid `href`/`to` destination, or vice versa. |
+| `W037` | Warning | Non-hidden `<input>`, `<select>`, or `<textarea>` has no accessible name: no non-empty `aria-label`, `aria-labelledby`, or `title`, no enclosing `<label>`, and no `<label for="...">` that matches its `id`. Inputs of type `hidden`, `submit`, `reset`, `button`, `image`, or a dynamic `type={...}` are skipped. |
+| `W038` | Warning | `<div>` or `<span>` has an `onClick` handler without an interactive `role` (not `presentation`/`none`) and a `tabindex`; prefer `<button type="button">`. |

@@ -26,6 +26,35 @@ When a style defines any responsive rule, interactive state, dark-mode override,
 2. Emit `class="... gx-xxxxxxxx"` (merging cleanly with any existing `class` attribute and omitting inline `style` so CSS cascade overrides work cleanly).
 3. Register the deduplicated stylesheet rules once per render pass and inject them into `<style id="gox-dynamic-styles">` during SSR and WebSocket DOM patches.
 
+### Layout, Positioning, and Motion Fields
+
+These typed `string` fields cover common layout and animation properties that previously needed `Extra`. Empty fields are skipped. They work the same way inside `Sm`/`Md`/`Lg`/`Xl`, `Hover`/`Focus`/`Active`, `Dark`, `ReducedMotion`, `Container`, and `Keyframes` steps, and `Merge` overrides them like any other field.
+
+| Field | CSS property |
+| --- | --- |
+| `Position` | `position` |
+| `Inset` | `inset` |
+| `Top`, `Right`, `Bottom`, `Left` | `top`, `right`, `bottom`, `left` |
+| `ZIndex` | `z-index` |
+| `Overflow` | `overflow` |
+| `BoxSizing` | `box-sizing` |
+| `Transform` | `transform` |
+| `Animation` | `animation` |
+
+`Style.CSS()` writes typed fields in a fixed order: `Inset` comes before `Top`/`Right`/`Bottom`/`Left`, so a side set together with `Inset` overrides that side. `Extra` entries are written last, so an `Extra` key with the same property name still wins.
+
+```go
+stickyHeader := styles.Style{
+    Position:  "sticky",
+    Top:       "0",
+    ZIndex:    "10",
+    BoxSizing: "border-box",
+    Overflow:  "hidden",
+    Md:        &styles.Style{Position: "static"},
+    Hover:     &styles.Style{Transform: "translateY(-1px)"},
+}
+```
+
 ### Breakpoints, States, Dark Mode, and Container Queries
 
 | Field | Generated CSS Target |
@@ -95,13 +124,13 @@ Attach `Keyframes` and `ReducedMotion` directly to any `styles.Style` so animati
 
 ```go
 var RiseKeyframes = styles.DefineKeyframes("dm-rise", map[string]styles.Style{
-    "from": {Opacity: "0", Extra: map[string]string{"transform": "translateY(12px)"}},
-    "to":   {Opacity: "1", Extra: map[string]string{"transform": "none"}},
+    "from": {Opacity: "0", Transform: "translateY(12px)"},
+    "to":   {Opacity: "1", Transform: "none"},
 })
 
 var AnimatedCard = styles.Style{
     Padding:       styles.Px(20),
-    Extra:         map[string]string{"animation": "dm-rise .4s ease both"},
+    Animation:     "dm-rise .4s ease both",
     Keyframes:     []styles.Keyframes{RiseKeyframes},
     ReducedMotion: styles.ReducedMotionNone(),
 }
@@ -179,7 +208,7 @@ var Surface = goxstyles.Style{
     Radius:        goxstyles.Px(10),
     Bg:            goxstyles.Colors.White,
     Border:        goxstyles.Border(1, goxstyles.Colors.Gray200),
-    Extra:         map[string]string{"animation": "fade-in .3s ease both"},
+    Animation:     "fade-in .3s ease both",
     Keyframes:     []goxstyles.Keyframes{FadeIn},
     ReducedMotion: goxstyles.ReducedMotionNone(),
     Dark:          &goxstyles.Style{Bg: goxstyles.Colors.Gray900, Color: goxstyles.Colors.White},

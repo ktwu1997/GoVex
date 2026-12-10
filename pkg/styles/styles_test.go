@@ -203,3 +203,81 @@ func TestStyleCSSSanitization(t *testing.T) {
 		t.Fatalf("unexpected compiled keyframes: %v", kfRules)
 	}
 }
+
+func TestLayoutAndPositionFields(t *testing.T) {
+	overlay := Style{
+		Display:   "block",
+		Position:  "absolute",
+		Inset:     "0",
+		Top:       "8px",
+		Right:     "auto",
+		Bottom:    "auto",
+		Left:      "50%",
+		ZIndex:    "0",
+		Overflow:  "hidden",
+		BoxSizing: "border-box",
+		Width:     Pct(100),
+		Transform: "translateX(-50%)",
+		Animation: "dm-fade .3s ease both",
+	}
+	want := "display:block;width:100%;position:absolute;inset:0;top:8px;right:auto;bottom:auto;left:50%;z-index:0;overflow:hidden;box-sizing:border-box;transform:translateX(-50%);animation:dm-fade .3s ease both;"
+	if got := overlay.CSS(); got != want {
+		t.Fatalf("CSS() =\n%q\nwant:\n%q", got, want)
+	}
+	if got := overlay.CSS(); got != want {
+		t.Fatalf("CSS() is not deterministic: %q", got)
+	}
+
+	// Typed fields still sit before Extra, so Extra keeps the last word.
+	withExtra := Style{Position: "relative", Extra: map[string]string{"position": "sticky"}}
+	if got := withExtra.CSS(); got != "position:relative;position:sticky;" {
+		t.Fatalf("CSS() with Extra = %q", got)
+	}
+
+	// Unsafe values are dropped like any other typed field.
+	unsafe := Style{Position: "fixed;color:red", Transform: "none}body{display:none", ZIndex: "1"}
+	if got := unsafe.CSS(); got != "z-index:1;" {
+		t.Fatalf("unsafe CSS() = %q", got)
+	}
+
+	responsive := Style{
+		Position: "relative",
+		Overflow: "auto",
+		Sm:       &Style{Position: "sticky", Top: "0"},
+		Md:       &Style{Inset: "auto 0 0 auto", ZIndex: "10"},
+		Hover:    &Style{Transform: "scale(1.02)"},
+		Dark:     &Style{Overflow: "visible", Animation: "none"},
+	}
+	cls, css := responsive.CompileClass()
+	if cls == "" {
+		t.Fatalf("expected non-empty compiled class")
+	}
+	for _, want := range []string{
+		"." + cls + "{position:relative;overflow:auto;}",
+		"." + cls + ":hover{transform:scale(1.02);}",
+		"body.dark ." + cls + "{overflow:visible;animation:none;}",
+		"@media (min-width: 640px){." + cls + "{position:sticky;top:0;}}",
+		"@media (min-width: 768px){." + cls + "{inset:auto 0 0 auto;z-index:10;}}",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("compiled CSS missing %q\nGot:\n%s", want, css)
+		}
+	}
+
+	merged := overlay.Merge(Style{Position: "fixed", ZIndex: "50", Animation: "none"})
+	wantMerged := "display:block;width:100%;position:fixed;inset:0;top:8px;right:auto;bottom:auto;left:50%;z-index:50;overflow:hidden;box-sizing:border-box;transform:translateX(-50%);animation:none;"
+	if got := merged.CSS(); got != wantMerged {
+		t.Fatalf("Merge().CSS() =\n%q\nwant:\n%q", got, wantMerged)
+	}
+	if kept := overlay.Merge(Style{}); kept.CSS() != want {
+		t.Fatalf("Merge(Style{}) lost fields: %q", kept.CSS())
+	}
+
+	kf := DefineKeyframes("dm-slide", map[string]Style{
+		"from": {Transform: "translateY(12px)", Opacity: "0"},
+		"to":   {Transform: "none", Opacity: "1"},
+	})
+	if got := kf.CSS(); got != "@keyframes dm-slide{from{opacity:0;transform:translateY(12px);}to{opacity:1;transform:none;}}\n" {
+		t.Fatalf("Keyframes.CSS() = %q", got)
+	}
+}

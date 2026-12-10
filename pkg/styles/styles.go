@@ -108,6 +108,17 @@ type Style struct {
 	MinHeight string
 	MaxHeight string
 
+	// Positioning, stacking and box model.
+	Position  string
+	Inset     string
+	Top       string
+	Right     string
+	Bottom    string
+	Left      string
+	ZIndex    string
+	Overflow  string
+	BoxSizing string
+
 	Margin  string
 	Padding string
 
@@ -118,7 +129,9 @@ type Style struct {
 	Shadow     string
 	Opacity    string
 	Cursor     string
+	Transform  string
 	Transition string
+	Animation  string
 
 	FontFamily string
 	FontSize   string
@@ -186,6 +199,16 @@ func (s Style) CSS() string {
 	writeProp("min-height", s.MinHeight)
 	writeProp("max-height", s.MaxHeight)
 
+	writeProp("position", s.Position)
+	writeProp("inset", s.Inset)
+	writeProp("top", s.Top)
+	writeProp("right", s.Right)
+	writeProp("bottom", s.Bottom)
+	writeProp("left", s.Left)
+	writeProp("z-index", s.ZIndex)
+	writeProp("overflow", s.Overflow)
+	writeProp("box-sizing", s.BoxSizing)
+
 	writeProp("margin", s.Margin)
 	writeProp("padding", s.Padding)
 
@@ -196,7 +219,9 @@ func (s Style) CSS() string {
 	writeProp("box-shadow", s.Shadow)
 	writeProp("opacity", s.Opacity)
 	writeProp("cursor", s.Cursor)
+	writeProp("transform", s.Transform)
 	writeProp("transition", s.Transition)
+	writeProp("animation", s.Animation)
 
 	writeProp("font-family", s.FontFamily)
 	writeProp("font-size", s.FontSize)
@@ -469,6 +494,15 @@ func (s Style) Merge(override Style) Style {
 		MaxWidth:       pick(s.MaxWidth, override.MaxWidth),
 		MinHeight:      pick(s.MinHeight, override.MinHeight),
 		MaxHeight:      pick(s.MaxHeight, override.MaxHeight),
+		Position:       pick(s.Position, override.Position),
+		Inset:          pick(s.Inset, override.Inset),
+		Top:            pick(s.Top, override.Top),
+		Right:          pick(s.Right, override.Right),
+		Bottom:         pick(s.Bottom, override.Bottom),
+		Left:           pick(s.Left, override.Left),
+		ZIndex:         pick(s.ZIndex, override.ZIndex),
+		Overflow:       pick(s.Overflow, override.Overflow),
+		BoxSizing:      pick(s.BoxSizing, override.BoxSizing),
 		Margin:         pick(s.Margin, override.Margin),
 		Padding:        pick(s.Padding, override.Padding),
 		Bg:             pick(s.Bg, override.Bg),
@@ -478,7 +512,9 @@ func (s Style) Merge(override Style) Style {
 		Shadow:         pick(s.Shadow, override.Shadow),
 		Opacity:        pick(s.Opacity, override.Opacity),
 		Cursor:         pick(s.Cursor, override.Cursor),
+		Transform:      pick(s.Transform, override.Transform),
 		Transition:     pick(s.Transition, override.Transition),
+		Animation:      pick(s.Animation, override.Animation),
 		FontFamily:     pick(s.FontFamily, override.FontFamily),
 		FontSize:       pick(s.FontSize, override.FontSize),
 		FontWeight:     pick(s.FontWeight, override.FontWeight),

@@ -979,6 +979,91 @@ func TestLiveBindInputChangeAndCoalescing(t *testing.T) {
 	t.Fatalf("burst did not settle on final value q%d with ack %d; latest=%+v", totalBurst, finalSeq, latest)
 }
 
+type keyFocusTestComp struct {
+	ctx     *goxrt.Context
+	draft   string
+	lastKey string
+	focused bool
+}
+
+func (c *keyFocusTestComp) Render(w io.Writer) error {
+	c.ctx.RegisterBinder("draft", func(v string) { c.draft = v })
+	keyID := c.ctx.NextEventID()
+	c.ctx.RegisterHandler(keyID, func(args []any) {
+		c.lastKey = ""
+		if len(args) > 0 {
+			if s, ok := args[0].(string); ok {
+				c.lastKey = s
+			}
+		}
+	})
+	focusID := c.ctx.NextEventID()
+	c.ctx.RegisterHandler(focusID, func(_ []any) { c.focused = true })
+	blurID := c.ctx.NextEventID()
+	c.ctx.RegisterHandler(blurID, func(_ []any) { c.focused = false })
+	_, err := fmt.Fprintf(w, `<div><input data-gox-bind="draft" value=%q data-gox-on-keydown=%q data-gox-on-focus=%q data-gox-on-blur=%q /><p>key:%s|draft:%s|focused:%t</p></div>`,
+		c.draft, keyID, focusID, blurID, c.lastKey, c.draft, c.focused)
+	return err
+}
+
+func TestKeyAndFocusEvents(t *testing.T) {
+	app := New("KeyFocusTest", func(ctx *goxrt.Context) goxrt.Component {
+		return &keyFocusTestComp{ctx: ctx}
+	})
+
+	// 1. client.js delegates key and focus events (focus/blur do not bubble, so focusin/focusout)
+	recJS := httptest.NewRecorder()
+	app.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, "/_gox/client.js", nil))
+	js := recJS.Body.String()
+	for _, marker := range []string{
+		`delegateEvent("keydown", "keydown", true)`,
+		`delegateEvent("keyup", "keyup", true)`,
+		`delegateEvent("focusin", "focus", false)`,
+		`delegateEvent("focusout", "blur", false)`,
+		"payload.value = e.key",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in /_gox/client.js", marker)
+		}
+	}
+
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	initMsg := readTestWSMessage(t, br)
+	if !strings.Contains(initMsg.HTML, "key:|draft:|focused:false") {
+		t.Fatalf("unexpected initial render: %+v", initMsg)
+	}
+	const keyEventID, focusEventID, blurEventID = "evt_1", "evt_2", "evt_3"
+
+	// 2. focus event runs the onFocus handler
+	sendTestWSMessage(t, conn, clientMessage{Type: "event", ID: focusEventID, Seq: 1})
+	if msg := readTestWSMessage(t, br); msg.Ack != 1 || !strings.Contains(msg.HTML, "focused:true") {
+		t.Fatalf("unexpected focus patch: %+v", msg)
+	}
+
+	// 3. keydown passes ev.key to the handler and applies buffered binds first
+	sendTestWSMessage(t, conn, clientMessage{
+		Type:  "event",
+		ID:    keyEventID,
+		Seq:   2,
+		Value: "Enter",
+		Binds: map[string]string{"draft": "ship it"},
+	})
+	if msg := readTestWSMessage(t, br); msg.Ack != 2 || !strings.Contains(msg.HTML, "key:Enter|draft:ship it|focused:true") {
+		t.Fatalf("unexpected keydown patch: %+v", msg)
+	}
+
+	// 4. blur event runs the onBlur handler
+	sendTestWSMessage(t, conn, clientMessage{Type: "event", ID: blurEventID, Seq: 3})
+	if msg := readTestWSMessage(t, br); msg.Ack != 3 || !strings.Contains(msg.HTML, "focused:false") {
+		t.Fatalf("unexpected blur patch: %+v", msg)
+	}
+}
+
 type testCtxKey string
 
 type statusWrapperWriter struct {

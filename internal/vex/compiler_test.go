@@ -1149,6 +1149,58 @@ export component App() {
 	}
 }
 
+func TestKeyAndFocusEventCodegen(t *testing.T) {
+	opts := DefaultOptions()
+	opts.SourceFile = "App.gox"
+
+	src := `mod app
+
+export component App() {
+	state lastKey = ""
+	state focused = false
+
+	onRelease := func() {
+		lastKey = "released"
+	}
+
+	return (
+		<div>
+			<input onKeyDown={(key string) => lastKey = key} onKeyUp={onRelease} onFocus={() => focused = true} onBlur={() => focused = false} />
+			<input onKeyDown={@js(console.log("down"))} onFocus={@js(console.log("focus"))} />
+		</div>
+	)
+}
+`
+	outBytes, err := CompileSource(src, opts)
+	if err != nil {
+		t.Fatalf("CompileSource failed: %v", err)
+	}
+	code := string(outBytes)
+
+	if _, parseErr := parser.ParseFile(token.NewFileSet(), "", code, 0); parseErr != nil {
+		t.Fatalf("compiled Go output failed go/parser.ParseFile: %v\n%s", parseErr, code)
+	}
+
+	for _, want := range []string{
+		`"data-gox-on-keydown"`,
+		`"data-gox-on-keyup"`,
+		`"data-gox-on-focus"`,
+		`"data-gox-on-blur"`,
+		`key := ""`,
+		`key = __v`,
+		`lastKey = key`,
+		`onRelease()`,
+		`focused = true`,
+		`focused = false`,
+		`"data-gox-js-keydown"`,
+		`"data-gox-js-focus"`,
+	} {
+		if !strings.Contains(code, want) {
+			t.Fatalf("expected %q in compiled code:\n%s", want, code)
+		}
+	}
+}
+
 func TestCompileFlowAndDerivedFlow(t *testing.T) {
 	opts := DefaultOptions()
 	opts.SourceFile = "App.gox"

@@ -344,6 +344,32 @@
     }
   });
 
+  // Delegated keyboard and focus handlers for client @js and onKeyDown/onKeyUp/onFocus/onBlur.
+  // Key events pass ev.key as the handler argument. focus/blur do not bubble, so the
+  // delegated listeners use focusin/focusout and map them to the onFocus/onBlur attributes.
+  function delegateEvent(domEvent, name, withKey) {
+    const jsAttr = "data-gox-js-" + name;
+    const srvAttr = "data-gox-on-" + name;
+    root.addEventListener(domEvent, (e) => {
+      const jsTarget = e.target.closest("[" + jsAttr + "]");
+      if (jsTarget && root.contains(jsTarget)) {
+        runJS(jsTarget.getAttribute(jsAttr), {}, false);
+      }
+
+      const target = e.target.closest("[" + srvAttr + "]");
+      if (!target || !root.contains(target)) return;
+      const id = target.getAttribute(srvAttr);
+      const seq = ++clientSeq;
+      const payload = { type: "event", id, seq, binds: collectBinds(root, seq) };
+      if (withKey) payload.value = e.key;
+      send(payload);
+    });
+  }
+  delegateEvent("keydown", "keydown", true);
+  delegateEvent("keyup", "keyup", true);
+  delegateEvent("focusin", "focus", false);
+  delegateEvent("focusout", "blur", false);
+
   // Lightweight DOM morphing (preserves focus & unchanged nodes)
   function morphRoot(container, html) {
     const tpl = document.createElement("template");

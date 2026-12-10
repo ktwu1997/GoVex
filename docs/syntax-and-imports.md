@@ -127,6 +127,7 @@ from "css" use { "reset.css", "theme.css" }
 - **Server-side handlers**:
   - Click & form submit: `<button type="button" onClick={onSave}>Save</button>`, `<button type="button" onClick={() => onToggle(task.ID)}>Toggle</button>`, `<form onSubmit={onSave}>...</form>`
   - Live input & change events: `<input onInput={(v) => query = v} />` (debounced `150ms`), `<select onChange={(v) => filter = v}>...</select>`, or zero-arg handlers (`onChange={onCategory}`).
+  - Keyboard & focus events: `<input onKeyDown={(key string) => { if key == "Enter" { onSave() } }} />` receives the browser's `event.key` (`onKeyUp` too); `onFocus` / `onBlur` take zero-arg handlers and, like `focusin` / `focusout`, also fire when focus moves into or out of a child element.
 - **Client-only events**:
   ```html
   <button type="button" onClick={@js(document.body.classList.toggle("dark"))}>Toggle Theme</button>

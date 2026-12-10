@@ -1020,6 +1020,8 @@ func TestKeyAndFocusEvents(t *testing.T) {
 		`delegateEvent("keyup", "keyup", true)`,
 		`delegateEvent("focusin", "focus", false)`,
 		`delegateEvent("focusout", "blur", false)`,
+		"if (withKey && e.isComposing) return;",
+		"clearAllDebounces();",
 		"payload.value = e.key",
 	} {
 		if !strings.Contains(js, marker) {

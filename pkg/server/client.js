@@ -351,6 +351,9 @@
     const jsAttr = "data-gox-js-" + name;
     const srvAttr = "data-gox-on-" + name;
     root.addEventListener(domEvent, (e) => {
+      if (!e.target || typeof e.target.closest !== "function") return;
+      if (withKey && e.isComposing) return;
+
       const jsTarget = e.target.closest("[" + jsAttr + "]");
       if (jsTarget && root.contains(jsTarget)) {
         runJS(jsTarget.getAttribute(jsAttr), {}, false);
@@ -358,6 +361,7 @@
 
       const target = e.target.closest("[" + srvAttr + "]");
       if (!target || !root.contains(target)) return;
+      clearAllDebounces();
       const id = target.getAttribute(srvAttr);
       const seq = ++clientSeq;
       const payload = { type: "event", id, seq, binds: collectBinds(root, seq) };

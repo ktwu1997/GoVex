@@ -70,7 +70,7 @@ func acceptsGzip(r *http.Request) bool {
 				name, value, ok := strings.Cut(param, "=")
 				if ok && strings.EqualFold(strings.TrimSpace(name), "q") {
 					parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-					if err != nil || parsed < 0 || parsed > 1 {
+					if err != nil || !(parsed >= 0 && parsed <= 1) {
 						parsed = 0
 					}
 					q = parsed
@@ -333,7 +333,7 @@ func (a *App) handleClientJS(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-cache")
 	h.Add("Vary", "Accept-Encoding")
 	body, etag := clientJS, clientJSETag
-	if acceptsGzip(r) {
+	if acceptsGzip(r) && h.Get("Content-Encoding") == "" {
 		h.Set("Content-Encoding", "gzip")
 		body, etag = clientJSGzip, clientJSGzipETag
 	}

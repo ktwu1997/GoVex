@@ -1178,6 +1178,7 @@ func gunzipTestBody(t *testing.T, data []byte) []byte {
 	if err != nil {
 		t.Fatalf("gzip.NewReader: %v", err)
 	}
+	defer zr.Close()
 	out, err := io.ReadAll(zr)
 	if err != nil {
 		t.Fatalf("read gzip body: %v", err)
@@ -1287,6 +1288,8 @@ func TestClientJSETagAndGzip(t *testing.T) {
 		"br, deflate":         false,
 		"gzipfoo":             false,
 		"gzip;q=abc":          false,
+		"gzip;q=NaN, *":       false,
+		"gzip;q=Inf, *":       false,
 		"":                    false,
 	} {
 		rec := get(http.MethodGet, map[string]string{"Accept-Encoding": ae})
@@ -1297,6 +1300,23 @@ func TestClientJSETagAndGzip(t *testing.T) {
 		if !varyHasAcceptEncoding(rec.Header()) {
 			t.Fatalf("Accept-Encoding %q: missing Vary: Accept-Encoding", ae)
 		}
+	}
+
+	appMW := New("TestMW", func(ctx *goxrt.Context) goxrt.Component {
+		return &counterTestComp{ctx: ctx}
+	})
+	appMW.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "br")
+			next.ServeHTTP(w, r)
+		})
+	})
+	mwReq := httptest.NewRequest(http.MethodGet, "/_gox/client.js", nil)
+	mwReq.Header.Set("Accept-Encoding", "gzip, br")
+	mwRec := httptest.NewRecorder()
+	appMW.ServeHTTP(mwRec, mwReq)
+	if mwRec.Code != http.StatusOK || mwRec.Header().Get("Content-Encoding") != "br" || mwRec.Header().Get("ETag") != etag || !bytes.Equal(mwRec.Body.Bytes(), clientJS) {
+		t.Fatalf("pre-encoded client.js: status=%d ce=%q etag=%q len=%d", mwRec.Code, mwRec.Header().Get("Content-Encoding"), mwRec.Header().Get("ETag"), mwRec.Body.Len())
 	}
 }
 

@@ -1060,6 +1060,8 @@ export component App(show bool, fields []string) {
 			<input type="TEXT" title="   " />
 			@go(for _, f := range fields { <input name={f} /> })
 			<span><input id="orphan" /></span>
+			<label for="   ">Blank</label>
+			<input id={fields[0]} />
 		</form>
 	)
 }
@@ -1074,6 +1076,7 @@ export component App(show bool, fields []string) {
 			{"W037", 13},
 			{"W037", 14},
 			{"W037", 15},
+			{"W037", 17},
 			{"W037", 5},
 		})
 	})
@@ -1092,6 +1095,7 @@ export component App(items []string) {
 			<div tabindex="0" onClick={@js(console.log(1))}>Tabindex only</div>
 			<span role="presentation" tabindex="0" onClick={() => {}}>Presentation</span>
 			@go(for _, it := range items { <span onClick={() => {}}>{it}</span> })
+			<div role="button" tabindex="abc" onClick={() => {}}>Bad tabindex</div>
 		</section>
 	)
 }
@@ -1105,6 +1109,7 @@ export component App(items []string) {
 			{"W038", 11},
 			{"W038", 12},
 			{"W038", 13},
+			{"W038", 14},
 			{"W038", 5},
 		})
 	})

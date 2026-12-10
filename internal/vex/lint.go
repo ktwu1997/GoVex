@@ -3,6 +3,7 @@ package vex
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -106,10 +107,12 @@ func (c *a11yContext) collectLabelTargets(file *parser.File) {
 				if forAttr, ok := findAttr(n, "for"); ok {
 					switch forAttr.Kind {
 					case parser.AttrString:
-						if c.labelFor == nil {
-							c.labelFor = make(map[string]bool)
+						if target := strings.TrimSpace(forAttr.Value); target != "" {
+							if c.labelFor == nil {
+								c.labelFor = make(map[string]bool)
+							}
+							c.labelFor[target] = true
 						}
-						c.labelFor[strings.TrimSpace(forAttr.Value)] = true
 					case parser.AttrExpr:
 						c.dynamicLabelFor = true
 					}
@@ -335,7 +338,7 @@ func lintElementA11y(el *parser.ElementNode, fileName string, fallbackLine int, 
 	// W038: clickable <div>/<span> needs a role and tabindex
 	if !el.IsComponent && (strings.EqualFold(el.Tag, "div") || strings.EqualFold(el.Tag, "span")) && hasAttr(el, "onclick") {
 		hasRole := hasInteractiveRole(el)
-		hasTabIndex := hasNonEmptyAttr(el, "tabindex")
+		hasTabIndex := hasValidTabIndex(el)
 		var missing string
 		switch {
 		case !hasRole && !hasTabIndex:
@@ -482,6 +485,22 @@ func hasInteractiveRole(el *parser.ElementNode) bool {
 		return false
 	}
 	return true
+}
+
+func hasValidTabIndex(el *parser.ElementNode) bool {
+	attr, ok := findAttr(el, "tabindex")
+	if !ok {
+		return false
+	}
+	switch attr.Kind {
+	case parser.AttrString:
+		_, err := strconv.Atoi(strings.TrimSpace(attr.Value))
+		return err == nil
+	case parser.AttrExpr, parser.AttrJS:
+		return true
+	default:
+		return false
+	}
 }
 
 func isValidNavTarget(attr parser.Attr) bool {

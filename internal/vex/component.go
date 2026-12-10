@@ -3,6 +3,9 @@ package vex
 import (
 	"bytes"
 	"fmt"
+	"go/ast"
+	goparser "go/parser"
+	"go/token"
 	"os"
 	"strings"
 
@@ -45,11 +48,14 @@ func (c *compiler) emitComponent(comp *parser.Component) error {
 	fmt.Fprintf(&c.buf, "\tcomp := &%s{Ctx: ctx}\n\n", structName)
 
 	c.boolStates = make(map[string]bool, len(comp.States))
+	c.numericStates = make(map[string]string)
 	for _, st := range comp.States {
 		t := strings.TrimSpace(st.Type)
 		initVal := strings.TrimSpace(st.Init)
 		if t == "bool" || initVal == "true" || initVal == "false" {
 			c.boolStates[st.Name] = true
+		} else if nt := numericBindType(st); nt != "" {
+			c.numericStates[st.Name] = nt
 		}
 	}
 
@@ -83,9 +89,21 @@ func (c *compiler) emitComponent(comp *parser.Component) error {
 		}
 		fmt.Fprintf(&c.buf, "\t_ = %s\n", st.Name)
 		if c.boundFields[st.Name] {
-			if c.boolStates[st.Name] {
+			// Numeric setters ignore input that does not parse (e.g. "" or "-" while typing) and keep the last valid value.
+			switch {
+			case c.boolStates[st.Name]:
 				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { %s = (v == \"true\") })\n", st.Name, st.Name)
-			} else {
+			case c.numericStates[st.Name] == "int":
+				c.usesStrconv = true
+				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { if __n, __err := strconv.Atoi(v); __err == nil { %s = __n } })\n", st.Name, st.Name)
+			case c.numericStates[st.Name] == "int64":
+				c.usesStrconv = true
+				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { if __n, __err := strconv.ParseInt(v, 10, 64); __err == nil { %s = __n } })\n", st.Name, st.Name)
+			case c.numericStates[st.Name] == "float64":
+				c.usesStrconv = true
+				c.usesMath = true
+				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { if __f, __err := strconv.ParseFloat(v, 64); __err == nil && !math.IsNaN(__f) && !math.IsInf(__f, 0) { %s = __f } })\n", st.Name, st.Name)
+			default:
 				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { %s = v })\n", st.Name, st.Name)
 			}
 		}
@@ -177,6 +195,43 @@ func (c *compiler) collectCSS(comp *parser.Component) string {
 		}
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+// numericBindType returns "int", "int64" or "float64" for a state that `bind` should parse as a number:
+// either an explicit numeric type (`state total int64 = 0`) or an untyped numeric initializer
+// (`state qty = 1`, `state volume = 0.5`, `state offset = -2`, `state big = int64(7)`). Otherwise it returns "".
+func numericBindType(st parser.StateDecl) string {
+	switch t := strings.TrimSpace(st.Type); t {
+	case "int", "int64", "float64":
+		return t
+	case "":
+	default:
+		return ""
+	}
+	expr, err := goparser.ParseExpr(strings.TrimSpace(st.Init))
+	if err != nil {
+		return ""
+	}
+	if u, ok := expr.(*ast.UnaryExpr); ok && (u.Op == token.SUB || u.Op == token.ADD) {
+		expr = u.X
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		switch e.Kind {
+		case token.INT:
+			return "int"
+		case token.FLOAT:
+			return "float64"
+		}
+	case *ast.CallExpr:
+		if id, ok := e.Fun.(*ast.Ident); ok && len(e.Args) == 1 {
+			switch id.Name {
+			case "int", "int64", "float64":
+				return id.Name
+			}
+		}
+	}
+	return ""
 }
 
 // splitLogicForStates separates initial server-loading statements (which state/derived initializers may reference)

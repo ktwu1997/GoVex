@@ -35,6 +35,11 @@ func (c *compiler) emitImports() {
 		seen["strconv|strconv"] = true
 	}
 
+	if c.usesMath {
+		c.buf.WriteString("\t\"math\"\n")
+		seen["math|math"] = true
+	}
+
 	if len(c.file.Components) > 0 || c.usesRuntime || len(c.file.Routes) > 0 {
 		fmt.Fprintf(&c.buf, "\tgoxrt %q\n", RuntimeImportPath)
 		seen["goxrt|"+RuntimeImportPath] = true

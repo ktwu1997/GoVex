@@ -121,11 +121,13 @@ type compiler struct {
 	usesRuntime       bool
 	usesRouter        bool
 	usesStrconv       bool
+	usesMath          bool
 	routerImportAlias string
 	evtCounter        int
 	childCounter      int
 	boundFields       map[string]bool
 	boolStates        map[string]bool
+	numericStates     map[string]string // bound state name -> "int" | "int64" | "float64"
 	resolvedImports   []resolvedGoxImport
 	resolvedCSSFiles  []string
 	compSymbols       map[string]string            // Named JSX Tag -> Go ctor call, e.g. "Header" -> "ui.NewHeader"
@@ -182,6 +184,7 @@ func (c *compiler) compile() ([]byte, error) {
 		c.childCounter = 0
 		c.boundFields = make(map[string]bool)
 		c.boolStates = make(map[string]bool)
+		c.numericStates = make(map[string]string)
 		if err := c.emitComponent(comp); err != nil {
 			return nil, err
 		}

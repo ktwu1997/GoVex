@@ -120,9 +120,12 @@ from "css" use { "reset.css", "theme.css" }
 - **Two-way form binding (`bind` vs. `bind:live`)**:
   - **Buffered (`bind={input}`)**: default for standard forms. Syncs field values on `click` or `submit` with zero WebSocket traffic while typing.
   - **Live debounced (`bind:live={search}` / `bind:live:300={search}`)**: syncs automatically after typing pauses (default `150ms` debounce, or custom milliseconds), and syncs immediately on `change` for `<select>` and `bool` checkboxes (`<input type="checkbox" bind:live={onlyOpen} />`). Focused inputs preserve unsent edits and cursor position across in-flight server patches (`seq`/`ack` + `activeElement` guard).
+  - **Value types**: `string` state binds the raw field value and `bool` state binds a checkbox's `checked`. `int`, `int64` and `float64` state (an explicit type such as `state total int64 = 0`, or an untyped literal such as `state qty = 1` / `state volume = 0.5`) is parsed with `strconv.Atoi` / `strconv.ParseInt` / `strconv.ParseFloat`. Input that does not parse, such as an empty field, a lone `-`, `2.5` for an `int`, or `NaN` / `Inf` for a `float64`, is ignored and the state keeps its last valid value.
   ```html
   <input bind:live={search} placeholder="Search..." />
   <input type="checkbox" bind:live={onlyOpen} />
+  <input type="number" bind:live={qty} />
+  <input type="range" min="0" max="1" step="0.05" bind:live={volume} />
   ```
 - **Server-side handlers**:
   - Click & form submit: `<button type="button" onClick={onSave}>Save</button>`, `<button type="button" onClick={() => onToggle(task.ID)}>Toggle</button>`, `<form onSubmit={onSave}>...</form>`

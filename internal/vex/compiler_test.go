@@ -1149,6 +1149,122 @@ export component App() {
 	}
 }
 
+func TestNumericBindCodegen(t *testing.T) {
+	opts := DefaultOptions()
+	opts.SourceFile = "App.gox"
+
+	src := `mod app
+
+import (
+	"math"
+	"strconv"
+)
+
+export component App() {
+	state qty = 1
+	state offset = -2
+	state count int = 0
+	state total int64 = 0
+	state big = int64(7)
+	state volume = 0.5
+	state price float64 = 0
+	state ratio = 1e3
+	state name = ""
+	state agree = false
+	label := strconv.Itoa(qty)
+	rounded := math.Round(volume)
+
+	return (
+		<div>
+			<input type="number" bind:live={qty} />
+			<input type="number" bind={offset} />
+			<input type="number" bind={count} />
+			<input type="number" bind={total} />
+			<input type="number" bind={big} />
+			<input type="range" bind:live={volume} />
+			<input type="number" bind={price} />
+			<input type="number" bind={ratio} />
+			<input bind={name} />
+			<input type="checkbox" bind={agree} />
+			<p>{label} {rounded}</p>
+		</div>
+	)
+}
+`
+	outBytes, err := CompileSource(src, opts)
+	if err != nil {
+		t.Fatalf("CompileSource failed: %v", err)
+	}
+	code := string(outBytes)
+
+	if _, parseErr := parser.ParseFile(token.NewFileSet(), "", code, 0); parseErr != nil {
+		t.Fatalf("compiled Go output failed go/parser.ParseFile: %v\n%s", parseErr, code)
+	}
+
+	for _, want := range []string{
+		`if __n, __err := strconv.Atoi(v); __err == nil {
+			qty = __n
+		}`,
+		`if __n, __err := strconv.Atoi(v); __err == nil {
+			offset = __n
+		}`,
+		`if __n, __err := strconv.Atoi(v); __err == nil {
+			count = __n
+		}`,
+		`if __n, __err := strconv.ParseInt(v, 10, 64); __err == nil {
+			total = __n
+		}`,
+		`if __n, __err := strconv.ParseInt(v, 10, 64); __err == nil {
+			big = __n
+		}`,
+		`if __f, __err := strconv.ParseFloat(v, 64); __err == nil && !math.IsNaN(__f) && !math.IsInf(__f, 0) {
+			volume = __f
+		}`,
+		`if __f, __err := strconv.ParseFloat(v, 64); __err == nil && !math.IsNaN(__f) && !math.IsInf(__f, 0) {
+			price = __f
+		}`,
+		`if __f, __err := strconv.ParseFloat(v, 64); __err == nil && !math.IsNaN(__f) && !math.IsInf(__f, 0) {
+			ratio = __f
+		}`,
+		`func(v string) { name = v }`,
+		`func(v string) { agree = (v == "true") }`,
+		`goxrt.WriteAttr(w, "value", qty)`,
+		`goxrt.WriteAttr(w, "value", volume)`,
+	} {
+		if !strings.Contains(code, want) {
+			t.Fatalf("expected %q in compiled code:\n%s", want, code)
+		}
+	}
+	if n := strings.Count(code, `"strconv"`); n != 1 {
+		t.Fatalf("expected exactly one strconv import, got %d:\n%s", n, code)
+	}
+	if n := strings.Count(code, `"math"`); n != 1 {
+		t.Fatalf("expected exactly one math import, got %d:\n%s", n, code)
+	}
+
+	// String and bool bindings must not pull in strconv or math.
+	plain := `mod app
+
+export component App() {
+	state name = ""
+	state agree = false
+	return (
+		<div>
+			<input bind={name} />
+			<input type="checkbox" bind={agree} />
+		</div>
+	)
+}
+`
+	plainBytes, err := CompileSource(plain, opts)
+	if err != nil {
+		t.Fatalf("CompileSource failed: %v", err)
+	}
+	if strings.Contains(string(plainBytes), `"strconv"`) || strings.Contains(string(plainBytes), `"math"`) {
+		t.Fatalf("string/bool binds must not import strconv or math:\n%s", plainBytes)
+	}
+}
+
 func TestKeyAndFocusEventCodegen(t *testing.T) {
 	opts := DefaultOptions()
 	opts.SourceFile = "App.gox"

@@ -112,6 +112,34 @@ When any session updates `Activity`, `pkg/flow` marks every active subscribed se
 
 ---
 
+### Optional Undo and Redo
+
+Enable bounded history on a flow definition, before binding components:
+
+```go
+var Draft = flow.Define("draft", DraftState{}).WithHistory(20)
+```
+
+The same builder works on `DefineShared`, `DefineWithActions`, and
+`DefineSharedWithActions`. It returns a fresh definition with the same initial
+state and scope, not a copy of live state. By default, or with a nonpositive
+limit, all four history methods return `false` and retain no snapshots.
+
+Call `Ctrl.CanUndo()` or `Ctrl.CanRedo()` to check availability, and
+`Ctrl.Undo()` or `Ctrl.Redo()` to move one step. A successful step returns
+`true`, immediately refreshes the invoking handle's `Data`, and notifies
+the same components as other writes. A session flow keeps independent
+history per session; undoing a shared flow affects all subscribers.
+
+Each `Set`, non-nil `Mutate`, or `Reset` records the state before that
+write. A new write after undo discards the redo branch. `Batch` groups
+renders, not history steps. Snapshots use normal flow cloning: use
+acyclic state made of concrete values and exported fields, rather than
+relying on cloning mutable references hidden behind interface values or
+unexported fields.
+
+---
+
 ## 4. Derived Flows (`flow.Derived`, `flow.Derived2`, `flow.Derived3`, `derived flow`)
 
 Compute read-only derived values from one (`flow.Derived`), two (`flow.Derived2`), or three (`flow.Derived3`) upstream flows (including chaining on another `DerivedFlow` or `ActionFlow`):

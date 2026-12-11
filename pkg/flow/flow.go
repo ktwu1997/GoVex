@@ -10,11 +10,13 @@ import (
 // Controller exposes built-in mutation and batching primitives (`Ctrl` namespace)
 // separated from user state fields (`Data`) and custom business actions (`Actions`).
 type Controller[S any] struct {
-	get    func() S
-	set    func(S)
-	mutate func(func(*S))
-	reset  func()
-	batch  func(func())
+	get     func() S
+	set     func(S)
+	mutate  func(func(*S))
+	reset   func()
+	batch   func(func())
+	step    func(redo bool) bool
+	canStep func(redo bool) bool
 }
 
 // Get returns a fresh snapshot of the current flow state.
@@ -41,6 +43,18 @@ func (c Controller[S]) Reset() {
 func (c Controller[S]) Batch(fn func()) {
 	c.batch(fn)
 }
+
+// Undo restores the previous snapshot, or returns false if none is available.
+func (c Controller[S]) Undo() bool { return c.step != nil && c.step(false) }
+
+// Redo restores the next snapshot, or returns false if none is available.
+func (c Controller[S]) Redo() bool { return c.step != nil && c.step(true) }
+
+// CanUndo reports whether the flow has a previous snapshot.
+func (c Controller[S]) CanUndo() bool { return c.canStep != nil && c.canStep(false) }
+
+// CanRedo reports whether the flow has a next snapshot.
+func (c Controller[S]) CanRedo() bool { return c.canStep != nil && c.canStep(true) }
 
 // Handle binds a Flow to a component context with separated Data (read) and Ctrl (write) namespaces.
 type Handle[S any] struct {
@@ -105,73 +119,83 @@ type Readable[S any] interface {
 }
 
 type cell[S any] struct {
-	mu  sync.RWMutex
-	val S
+	mu      sync.RWMutex
+	val     S
+	history *history[S]
 }
 
 // Flow represents a decentralized, session-isolated (or opt-in shared) reactive state container.
 type Flow[S any] struct {
-	name    string
-	initial S
-	shared  bool
+	name       string
+	initial    S
+	maxHistory int
+	shared     *cell[S]
 
 	mu   sync.RWMutex
-	val  S
 	subs map[*goxrt.Context]struct{}
 }
 
 // Define declares a session-isolated flow backed by each session's Context vault.
 func Define[S any](name string, initial S) *Flow[S] {
-	return &Flow[S]{
-		name:    name,
-		initial: cloneValue(initial),
-	}
+	return newFlow(name, initial, false, 0)
 }
 
 // DefineShared declares a shared multi-session flow whose updates fan out in real time across subscribers.
 func DefineShared[S any](name string, initial S) *Flow[S] {
-	return &Flow[S]{
-		name:    name,
-		initial: cloneValue(initial),
-		val:     cloneValue(initial),
-		shared:  true,
-		subs:    make(map[*goxrt.Context]struct{}),
+	return newFlow(name, initial, true, 0)
+}
+
+// WithHistory returns a new flow definition with the same name, initial state,
+// and session scope. It does not copy live state or subscribers.
+// A nonpositive maxSteps disables history.
+func (f *Flow[S]) WithHistory(maxSteps int) *Flow[S] {
+	return newFlow(f.name, f.initial, f.IsShared(), maxSteps)
+}
+
+func newFlow[S any](name string, initial S, shared bool, maxSteps int) *Flow[S] {
+	f := &Flow[S]{name: name, initial: cloneValue(initial), maxHistory: maxSteps}
+	if shared {
+		f.shared = f.newCell()
+		f.subs = make(map[*goxrt.Context]struct{})
 	}
+	return f
+}
+
+func (f *Flow[S]) newCell() *cell[S] {
+	c := &cell[S]{val: cloneValue(f.initial)}
+	if f.maxHistory > 0 {
+		c.history = &history[S]{limit: f.maxHistory}
+	}
+	return c
 }
 
 // Name returns the flow identifier.
 func (f *Flow[S]) Name() string { return f.name }
 
 // IsShared reports whether this flow shares state across all subscribed sessions.
-func (f *Flow[S]) IsShared() bool { return f.shared }
+func (f *Flow[S]) IsShared() bool { return f.shared != nil }
 
 func (f *Flow[S]) readFor(ctx *goxrt.Context) S {
-	if f.shared {
-		f.subscribe(ctx)
-		f.mu.RLock()
-		snap := cloneValue(f.val)
-		f.mu.RUnlock()
-		return snap
-	}
-	c := f.sessionCell(ctx)
+	f.subscribe(ctx)
+	c := f.cellFor(ctx)
 	c.mu.RLock()
-	snap := cloneValue(c.val)
-	c.mu.RUnlock()
-	return snap
+	defer c.mu.RUnlock()
+	return cloneValue(c.val)
 }
 
-func (f *Flow[S]) sessionCell(ctx *goxrt.Context) *cell[S] {
-	if ctx == nil {
-		return &cell[S]{val: cloneValue(f.initial)}
+func (f *Flow[S]) cellFor(ctx *goxrt.Context) *cell[S] {
+	if f.shared != nil {
+		return f.shared
 	}
-	raw := ctx.VaultGetOrCreate(f, func() any {
-		return &cell[S]{val: cloneValue(f.initial)}
-	})
+	if ctx == nil {
+		return f.newCell()
+	}
+	raw := ctx.VaultGetOrCreate(f, func() any { return f.newCell() })
 	return raw.(*cell[S])
 }
 
 func (f *Flow[S]) subscribe(ctx *goxrt.Context) {
-	if !f.shared || ctx == nil {
+	if !f.IsShared() || ctx == nil {
 		return
 	}
 	f.mu.Lock()
@@ -194,7 +218,7 @@ func (f *Flow[S]) subscribe(ctx *goxrt.Context) {
 
 // Unsubscribe removes ctx from a shared flow's notification set.
 func (f *Flow[S]) Unsubscribe(ctx *goxrt.Context) {
-	if !f.shared || ctx == nil {
+	if !f.IsShared() || ctx == nil {
 		return
 	}
 	f.mu.Lock()
@@ -215,74 +239,92 @@ func (f *Flow[S]) notifyShared() {
 	}
 }
 
-func (f *Flow[S]) setFor(ctx *goxrt.Context, next S) {
-	if f.shared {
-		f.mu.Lock()
-		f.val = cloneValue(next)
-		f.mu.Unlock()
+func (f *Flow[S]) notify(ctx *goxrt.Context) {
+	if f.IsShared() {
 		f.notifyShared()
-		return
+	} else if ctx != nil {
+		ctx.MarkDirty()
 	}
-	c := f.sessionCell(ctx)
-	c.mu.Lock()
-	c.val = cloneValue(next)
-	c.mu.Unlock()
-	ctx.MarkDirty()
+}
+
+func (f *Flow[S]) setFor(ctx *goxrt.Context, next S) {
+	f.write(ctx, func(S) S { return cloneValue(next) })
 }
 
 func (f *Flow[S]) mutateFor(ctx *goxrt.Context, fn func(*S)) {
 	if fn == nil {
 		return
 	}
-	if f.shared {
-		f.mu.Lock()
-		next := cloneValue(f.val)
+	f.write(ctx, func(old S) S {
+		next := cloneValue(old)
 		fn(&next)
-		f.val = next
-		f.mu.Unlock()
-		f.notifyShared()
-		return
-	}
-	c := f.sessionCell(ctx)
+		return next
+	})
+}
+
+func (f *Flow[S]) write(ctx *goxrt.Context, next func(S) S) {
+	f.cellFor(ctx).write(next)
+	f.notify(ctx)
+}
+
+func (c *cell[S]) write(next func(S) S) {
 	c.mu.Lock()
-	next := cloneValue(c.val)
-	fn(&next)
-	c.val = next
-	c.mu.Unlock()
-	ctx.MarkDirty()
+	defer c.mu.Unlock()
+	value := next(c.val)
+	if c.history != nil {
+		c.history.record(c.val)
+	}
+	c.val = value
 }
 
-func (f *Flow[S]) resetFor(ctx *goxrt.Context) {
-	f.setFor(ctx, cloneValue(f.initial))
+func (f *Flow[S]) stepFor(ctx *goxrt.Context, redo bool) bool {
+	if !f.cellFor(ctx).step(redo) {
+		return false
+	}
+	f.notify(ctx)
+	return true
 }
 
-func makeBoundController[S any](ctx *goxrt.Context, read func() S, set func(S), mutate func(func(*S)), reset func(), onAfterWrite func()) Controller[S] {
+func (c *cell[S]) step(redo bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.history != nil && c.history.step(&c.val, redo)
+}
+
+func (f *Flow[S]) canStepFor(ctx *goxrt.Context, redo bool) bool {
+	c := f.cellFor(ctx)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.history != nil && c.history.canStep(redo)
+}
+
+func (f *Flow[S]) boundController(ctx *goxrt.Context, read func() S, afterWrite func()) Controller[S] {
 	return Controller[S]{
 		get: read,
 		set: func(next S) {
-			set(next)
-			if onAfterWrite != nil {
-				onAfterWrite()
-			}
+			f.setFor(ctx, next)
+			afterWrite()
 		},
 		mutate: func(fn func(*S)) {
-			mutate(fn)
-			if onAfterWrite != nil {
-				onAfterWrite()
-			}
+			f.mutateFor(ctx, fn)
+			afterWrite()
 		},
 		reset: func() {
-			reset()
-			if onAfterWrite != nil {
-				onAfterWrite()
-			}
+			f.setFor(ctx, f.initial)
+			afterWrite()
 		},
 		batch: func(fn func()) {
 			Batch(ctx, fn)
-			if onAfterWrite != nil {
-				onAfterWrite()
-			}
+			afterWrite()
 		},
+		step: func(redo bool) bool {
+			if !f.stepFor(ctx, redo) {
+				return false
+			}
+			afterWrite()
+			return true
+		},
+		canStep: func(redo bool) bool { return f.canStepFor(ctx, redo) },
 	}
 }
 
@@ -293,14 +335,7 @@ func (f *Flow[S]) Use(ctx *goxrt.Context) *Handle[S] {
 		Data: read(),
 		sync: read,
 	}
-	h.Ctrl = makeBoundController(
-		ctx,
-		read,
-		func(next S) { f.setFor(ctx, next) },
-		func(fn func(*S)) { f.mutateFor(ctx, fn) },
-		func() { f.resetFor(ctx) },
-		func() { h.Sync() },
-	)
+	h.Ctrl = f.boundController(ctx, read, h.Sync)
 	return h
 }
 
@@ -326,6 +361,12 @@ func DefineSharedWithActions[S, A any](name string, initial S, build func(ctrl C
 	}
 }
 
+// WithHistory returns a new action flow definition with bounded undo/redo.
+// See Flow.WithHistory for the lifetime and capacity rules.
+func (af *ActionFlow[S, A]) WithHistory(maxSteps int) *ActionFlow[S, A] {
+	return &ActionFlow[S, A]{core: af.core.WithHistory(maxSteps), build: af.build}
+}
+
 // Name returns the flow identifier.
 func (af *ActionFlow[S, A]) Name() string { return af.core.Name() }
 
@@ -348,14 +389,7 @@ func (af *ActionFlow[S, A]) Use(ctx *goxrt.Context) *ActionHandle[S, A] {
 		Data: read(),
 		sync: read,
 	}
-	h.Ctrl = makeBoundController(
-		ctx,
-		read,
-		func(next S) { af.core.setFor(ctx, next) },
-		func(fn func(*S)) { af.core.mutateFor(ctx, fn) },
-		func() { af.core.resetFor(ctx) },
-		func() { h.Sync() },
-	)
+	h.Ctrl = af.core.boundController(ctx, read, h.Sync)
 	if af.build != nil {
 		h.Actions = af.build(h.Ctrl)
 	}

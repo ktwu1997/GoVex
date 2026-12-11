@@ -293,3 +293,107 @@ func TestFlowBatching(t *testing.T) {
 		t.Fatalf("unexpected batched values: a=%d b=%d", ha.Data, hb.Data)
 	}
 }
+
+func TestHistoryIsOptInAndSessionIsolated(t *testing.T) {
+	base := Define("editor", cartState{Items: []string{"original"}, Meta: map[string]int{"rev": 0}})
+	enabled := base.WithHistory(2)
+	ctx := goxrt.NewContext()
+	var dirty int
+	ctx.OnDirty = func() { dirty++ }
+
+	plain := base.Use(ctx)
+	disabled := enabled.WithHistory(0).Use(ctx)
+	for _, h := range []*Handle[cartState]{plain, disabled} {
+		h.Ctrl.Reset()
+		if h.Ctrl.CanUndo() || h.Ctrl.Undo() || h.Ctrl.CanRedo() || h.Ctrl.Redo() {
+			t.Fatal("history must be disabled by default and for zero capacity")
+		}
+	}
+
+	editor := enabled.Use(ctx)
+	sibling := enabled.Use(ctx)
+	other := enabled.Use(goxrt.NewContext())
+	next := cartState{Items: []string{"first"}, Meta: map[string]int{"rev": 1}}
+	editor.Ctrl.Set(next)
+	next.Items[0] = "outside"
+	next.Meta["rev"] = 99
+	editor.Ctrl.Mutate(func(s *cartState) {
+		s.Items[0], s.Meta["rev"] = "second", 2
+	})
+	editor.Ctrl.Reset() // The oldest entry is evicted: the last two states are first and second.
+	editor.Data.Items[0] = "not stored"
+	editor.Data.Meta["rev"] = 99
+
+	if !editor.Ctrl.CanUndo() || !editor.Ctrl.Undo() || editor.Data.Items[0] != "second" {
+		t.Fatalf("undo must immediately refresh the invoking handle: %+v", editor.Data)
+	}
+	if !sibling.Ctrl.Undo() || sibling.Data.Items[0] != "first" || sibling.Data.Meta["rev"] != 1 {
+		t.Fatalf("handles in one session must share history without aliasing snapshots: %+v", sibling.Data)
+	}
+	if editor.Ctrl.CanUndo() || editor.Ctrl.Undo() || other.Ctrl.CanUndo() || other.Ctrl.CanRedo() {
+		t.Fatal("undo must stop at capacity and not cross session boundaries")
+	}
+	if editor.Ctrl.Get().Meta["rev"] != 1 || other.Ctrl.Get().Meta["rev"] != 0 {
+		t.Fatal("states must remain isolated")
+	}
+	if !editor.Ctrl.Redo() || editor.Data.Meta["rev"] != 2 || !editor.Ctrl.Redo() ||
+		editor.Data.Items[0] != "original" || editor.Data.Meta["rev"] != 0 || editor.Ctrl.Redo() {
+		t.Fatalf("redo round trip failed: %+v", editor.Data)
+	}
+	if !editor.Ctrl.Undo() || !editor.Ctrl.CanRedo() {
+		t.Fatal("undo should make the last state redoable")
+	}
+	editor.Ctrl.Mutate(nil)
+	if !editor.Ctrl.CanRedo() {
+		t.Fatal("a nil mutation must not discard redo")
+	}
+	editor.Ctrl.Set(next)
+	if editor.Ctrl.CanRedo() || editor.Ctrl.Redo() || !editor.Ctrl.Undo() || editor.Data.Meta["rev"] != 2 {
+		t.Fatal("a new write must discard the redo branch and remain undoable")
+	}
+	if dirty != 12 {
+		t.Fatalf("successful writes or steps should mark dirty exactly once, got %d", dirty)
+	}
+}
+
+func TestSharedActionHistoryFanOutAndConcurrentUse(t *testing.T) {
+	build := func(c Controller[int]) func(int) {
+		return c.Set
+	}
+	store := DefineSharedWithActions("shared", 0, build).WithHistory(1)
+	a, b := goxrt.NewContext(), goxrt.NewContext()
+	var dirtyA, dirtyB atomic.Int32
+	a.OnDirty = func() { dirtyA.Add(1) }
+	b.OnDirty = func() {
+		// Dirty callbacks must run outside locks; a callback may read state.
+		_ = store.readFor(b)
+		dirtyB.Add(1)
+	}
+	ha, hb := store.Use(a), store.Use(b)
+	ha.Actions(1)
+	hb.Actions(2)
+	if !ha.Ctrl.Undo() || ha.Data != 1 || ha.Ctrl.Undo() || !hb.Ctrl.Redo() || hb.Data != 2 {
+		t.Fatal("shared action history should retain one snapshot and refresh the invoking handle")
+	}
+	ha.Sync()
+	if ha.Data != 2 || dirtyA.Load() != 4 || dirtyB.Load() != 4 {
+		t.Fatal("all successful shared writes and steps must fan out")
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ha.Actions(3)
+			hb.Ctrl.Undo()
+			ha.Ctrl.Redo()
+			_ = hb.Ctrl.CanUndo()
+			_ = ha.Ctrl.CanRedo()
+		}()
+	}
+	wg.Wait()
+	if dirtyA.Load() != dirtyB.Load() {
+		t.Fatal("all subscribers should receive every shared update")
+	}
+}

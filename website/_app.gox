@@ -19,7 +19,7 @@ app {
         <meta name="theme-color" content="#0b1120" />
         <meta property="og:title" content="GoVex - Go-First Full-Stack Web UI Framework" />
         <meta property="og:description" content="Compile single-file .gox components into a standalone Go binary with zero external runtime dependencies." />
-        <meta property="og:image" content="/logo-dark.png" />
+        <meta property="og:image" content="https://govex-website.onrender.com/logo-dark.png" />
     )
 }
 

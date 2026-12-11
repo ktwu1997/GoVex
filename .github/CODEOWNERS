@@ -1,5 +1,5 @@
-# Default reviewers: either the maintainer or friedman-max can approve code and docs PRs.
-* @newoxanamerym @friedman-max
+# Default reviewers: the maintainer, friedman-max, or Daronely can approve code and docs PRs.
+* @newoxanamerym @friedman-max @Daronely
 
 # Critical infrastructure, dependencies, and release files require maintainer approval.
 /.github/       @newoxanamerym

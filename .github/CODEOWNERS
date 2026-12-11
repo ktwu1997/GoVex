@@ -1,0 +1,8 @@
+# Default reviewers: either the maintainer or friedman-max can approve code and docs PRs.
+* @newoxanamerym @friedman-max
+
+# Critical infrastructure, dependencies, and release files require maintainer approval.
+/.github/       @newoxanamerym
+/VERSION        @newoxanamerym
+/go.mod         @newoxanamerym
+/render.yaml    @newoxanamerym

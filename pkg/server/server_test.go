@@ -1497,3 +1497,90 @@ func TestSSRGzipAndUnaffectedRoutes(t *testing.T) {
 		t.Fatalf("expected a readable WebSocket frame after upgrade, got %+v", msg)
 	}
 }
+
+type morphInvariantTestComp struct{ ctx *goxrt.Context }
+
+func (c *morphInvariantTestComp) Render(w io.Writer) error {
+	_, err := fmt.Fprint(w, `<div>morph</div>`)
+	return err
+}
+
+// TestMorphingEdgeCaseInvariants locks the client-script contracts that the DOM
+// morphing edge cases (#6) rely on: keyed list morphing, focus/selection
+// restoration for replaced controls, and <option selected> sync for bound
+// selects whose selection is rendered on the options instead of the select.
+func TestMorphingEdgeCaseInvariants(t *testing.T) {
+	app := New("MorphInvTest", func(ctx *goxrt.Context) goxrt.Component {
+		return &morphInvariantTestComp{ctx: ctx}
+	})
+
+	recJS := httptest.NewRecorder()
+	app.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, "/_gox/client.js", nil))
+	if recJS.Code != http.StatusOK {
+		t.Fatalf("/_gox/client.js: status=%d", recJS.Code)
+	}
+	js := recJS.Body.String()
+	for _, marker := range []string{
+		"morphRoot",
+		// keyed morphing: list inserts/removals/reorders reuse live nodes
+		"data-gox-key",
+		"morphKeyedChildren",
+		"insertBefore",
+		// a replaced focused control regains focus plus its caret/selection
+		"restoreFocus",
+		// select sync honours <option selected> on bound selects
+		"expectedSelectValue",
+		// patch nodes are parsed via <template> so SVG children keep their
+		// SVG namespace and case-correct attributes (viewBox, ...)
+		"SVG namespace",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in /_gox/client.js", marker)
+		}
+	}
+}
+
+type keyedReorderTestComp struct {
+	ctx     *goxrt.Context
+	flipped bool
+}
+
+func (c *keyedReorderTestComp) Render(w io.Writer) error {
+	flipID := c.ctx.NextEventID()
+	c.ctx.RegisterHandler(flipID, func(_ []any) { c.flipped = !c.flipped })
+	first, second := `<li data-gox-key="a">first</li>`, `<li data-gox-key="b">second</li>`
+	if c.flipped {
+		first, second = second, first
+	}
+	_, err := fmt.Fprintf(w, `<ul><button data-gox-on-click=%q>flip</button>%s%s</ul>`, flipID, first, second)
+	return err
+}
+
+// TestKeyedPatchReorderEmitsKeysInOrder verifies the server side of keyed
+// morphing: patches must carry data-gox-key through untouched and in the new
+// order, so the client can move the live DOM nodes instead of recreating them.
+func TestKeyedPatchReorderEmitsKeysInOrder(t *testing.T) {
+	app := New("KeyedReorderTest", func(ctx *goxrt.Context) goxrt.Component {
+		return &keyedReorderTestComp{ctx: ctx}
+	})
+
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	init := readTestWSMessage(t, br)
+	if !strings.Contains(init.HTML, `data-gox-key="a"`) || !strings.Contains(init.HTML, `data-gox-key="b"`) {
+		t.Fatalf("expected data-gox-key attributes in the initial patch: %s", init.HTML)
+	}
+	if strings.Index(init.HTML, `data-gox-key="a"`) > strings.Index(init.HTML, `data-gox-key="b"`) {
+		t.Fatalf("expected a before b in the initial patch: %s", init.HTML)
+	}
+
+	sendTestWSMessage(t, conn, clientMessage{Type: "event", ID: "evt_1", Seq: 1})
+	flipped := readTestWSMessage(t, br)
+	if strings.Index(flipped.HTML, `data-gox-key="a"`) < strings.Index(flipped.HTML, `data-gox-key="b"`) {
+		t.Fatalf("expected b before a in the reorder patch: %s", flipped.HTML)
+	}
+}

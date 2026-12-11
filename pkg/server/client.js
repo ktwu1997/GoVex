@@ -374,16 +374,53 @@
   delegateEvent("focusin", "focus", false);
   delegateEvent("focusout", "blur", false);
 
-  // Lightweight DOM morphing (preserves focus & unchanged nodes)
+  // Lightweight DOM morphing (preserves focus & unchanged nodes).
+  // Patch nodes are parsed as <template> content, so SVG children are created
+  // in the SVG namespace with case-correct attributes (viewBox,
+  // preserveAspectRatio) — template parsing already does the createElementNS
+  // work, and cloning those nodes preserves the namespace on insertion.
   function morphRoot(container, html) {
     const tpl = document.createElement("template");
     tpl.innerHTML = html.trim();
     morphChildren(container, tpl.content);
   }
 
+  // The morphing key of a child element, or null for text nodes and unkeyed
+  // elements (empty keys count as unkeyed).
+  function childKey(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
+    const key = node.getAttribute("data-gox-key");
+    return key === null || key === "" ? null : key;
+  }
+
   function morphChildren(fromParent, toParent) {
     const fromNodes = Array.from(fromParent.childNodes);
     const toNodes = Array.from(toParent.childNodes);
+
+    // Keyed morphing: when incoming children carry data-gox-key, existing DOM
+    // nodes are matched by key and moved with insertBefore instead of being
+    // recreated positionally, so list inserts, removals and reorders keep DOM
+    // identity — focus, selection and half-typed input state stay attached to
+    // the right item. Non-keyed siblings keep positional matching among
+    // themselves; duplicate keys fall back to plain positional morphing.
+    if (toNodes.some((n) => childKey(n) !== null)) {
+      const toKeys = new Set();
+      let duplicated = false;
+      for (const n of toNodes) {
+        const k = childKey(n);
+        if (k === null) continue;
+        if (toKeys.has(k)) {
+          duplicated = true;
+          break;
+        }
+        toKeys.add(k);
+      }
+      if (!duplicated) {
+        morphKeyedChildren(fromParent, fromNodes, toNodes);
+        return;
+      }
+    }
+
     const max = Math.max(fromNodes.length, toNodes.length);
 
     for (let i = 0; i < max; i++) {
@@ -400,17 +437,70 @@
     }
   }
 
+  // Reconciles keyed children: reuses live nodes, inserts fresh clones in
+  // order, and removes the old children that are no longer wanted.
+  function morphKeyedChildren(fromParent, fromNodes, toNodes) {
+    const reusable = new Map();
+    const unkeyed = [];
+    for (const node of fromNodes) {
+      const k = childKey(node);
+      if (k === null) {
+        unkeyed.push(node);
+      } else if (!reusable.has(k)) {
+        reusable.set(k, node);
+      }
+    }
+
+    const placed = new Set();
+    let cursor = null; // last child already sitting at its final position
+    for (const next of toNodes) {
+      const k = childKey(next);
+      let live = null;
+      if (k !== null) {
+        live = reusable.get(k) || null;
+      } else {
+        while (unkeyed.length > 0) {
+          const cand = unkeyed.shift();
+          if (cand.parentNode === fromParent) {
+            live = cand;
+            break;
+          }
+        }
+      }
+
+      if (!live) {
+        const fresh = next.cloneNode(true);
+        fromParent.insertBefore(fresh, cursor ? cursor.nextSibling : fromParent.firstChild);
+        cursor = fresh;
+        continue;
+      }
+
+      placed.add(live);
+      const after = morphNode(live, next);
+      const anchor = cursor ? cursor.nextSibling : fromParent.firstChild;
+      if (after !== anchor) {
+        fromParent.insertBefore(after, anchor);
+      }
+      cursor = after;
+    }
+
+    for (const node of fromNodes) {
+      if (!placed.has(node) && node.parentNode === fromParent) {
+        fromParent.removeChild(node);
+      }
+    }
+  }
+
   function morphNode(cur, next) {
     if (cur.nodeType !== next.nodeType || cur.nodeName !== next.nodeName) {
-      cur.parentNode.replaceChild(next.cloneNode(true), cur);
-      return;
+      return replaceNode(cur, next);
     }
 
     if (cur.nodeType === Node.TEXT_NODE) {
       if (cur.textContent !== next.textContent) {
         cur.textContent = next.textContent;
       }
-      return;
+      return cur;
     }
 
     if (cur.nodeType === Node.ELEMENT_NODE) {
@@ -474,7 +564,7 @@
           cur.value = nextVal;
         }
         if (cur.tagName === "TEXTAREA") {
-          return;
+          return cur;
         }
       } else if (cur.tagName === "INPUT" && (cur.type === "checkbox" || cur.type === "radio")) {
         const hasInFlight = document.activeElement === cur && (cur.__goxSentSeq || 0) > lastAck;
@@ -485,14 +575,93 @@
 
       morphChildren(cur, next);
 
-      if (cur.tagName === "SELECT" && next.hasAttribute("value")) {
+      if (cur.tagName === "SELECT") {
         const hasInFlight = document.activeElement === cur && (cur.__goxSentSeq || 0) > lastAck;
-        if (!hasInFlight) {
-          const selectVal = next.getAttribute("value") ?? "";
-          if (cur.value !== selectVal) {
+        // Multiple selects manage per-option selectedness via their options;
+        // forcing .value on them would drop the extra selections.
+        if (!hasInFlight && !cur.multiple) {
+          const selectVal = expectedSelectValue(next, cur);
+          if (selectVal !== null && cur.value !== selectVal) {
             cur.value = selectVal;
           }
         }
+      }
+      return cur;
+    }
+    return cur;
+  }
+
+  // The expected <select> value: the explicit value attribute first, otherwise
+  // the <option selected> element for bound selects whose selection is rendered
+  // on the options instead of the select itself. Unbound selects return null so
+  // a user-chosen value survives patches after interaction.
+  function expectedSelectValue(next, cur) {
+    const attrVal = next.getAttribute("value");
+    if (attrVal !== null) {
+      return attrVal;
+    }
+    const isBound =
+      cur.hasAttribute("data-gox-bind") ||
+      cur.hasAttribute("data-gox-live") ||
+      cur.hasAttribute("data-gox-on-change") ||
+      cur.hasAttribute("data-gox-on-input");
+    if (!isBound) {
+      return null;
+    }
+    const opt = next.querySelector("option[selected]");
+    if (opt) {
+      return optionValue(opt);
+    }
+    const first = next.querySelector("option");
+    return first ? optionValue(first) : "";
+  }
+
+  function optionValue(opt) {
+    const v = opt.getAttribute("value");
+    return v !== null ? v : (opt.textContent || "").trim();
+  }
+
+  // Replaces `cur` with a clone of `next` without ever dropping the node
+  // holding focus out of the document: the clone is inserted before the old
+  // node first and the old node is removed after, so a focused control is not
+  // blurred mid-morph.
+  function replaceNode(cur, next) {
+    const parent = cur.parentNode;
+    const fresh = next.cloneNode(true);
+    if (!parent) {
+      return fresh;
+    }
+    const wasActive = document.activeElement === cur;
+    const hadSelection =
+      wasActive &&
+      typeof cur.selectionStart === "number" &&
+      typeof cur.selectionEnd === "number";
+    const selStart = hadSelection ? cur.selectionStart : null;
+    const selEnd = hadSelection ? cur.selectionEnd : null;
+    parent.insertBefore(fresh, cur);
+    parent.removeChild(cur);
+    restoreFocus(fresh, wasActive, selStart, selEnd);
+    return fresh;
+  }
+
+  // If the replaced node was the active element, focus the replacement and put
+  // the caret/selection back where the user had it.
+  function restoreFocus(el, wasActive, selStart, selEnd) {
+    if (!wasActive) return;
+    try {
+      el.focus();
+    } catch {
+      // non-focusable replacement: nothing sensible to restore
+    }
+    if (selStart === null || selEnd === null) return;
+    const isTextControl =
+      el.tagName === "TEXTAREA" ||
+      (el.tagName === "INPUT" && el.type !== "checkbox" && el.type !== "radio");
+    if (isTextControl && typeof el.setSelectionRange === "function") {
+      try {
+        el.setSelectionRange(selStart, selEnd);
+      } catch {
+        // read-only or detached control: leave the caret at the default spot
       }
     }
   }

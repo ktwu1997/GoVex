@@ -132,11 +132,49 @@ the same components as other writes. A session flow keeps independent
 history per session; undoing a shared flow affects all subscribers.
 
 Each `Set`, non-nil `Mutate`, or `Reset` records the state before that
-write. A new write after undo discards the redo branch. `Batch` groups
+write, unless an equality comparator skips it (see below). A new write
+after undo discards the redo branch. `Batch` groups
 renders, not history steps. Snapshots use normal flow cloning: use
 acyclic state made of concrete values and exported fields, rather than
 relying on cloning mutable references hidden behind interface values or
 unexported fields.
+
+### Skipping No-Op Writes (`WithEqual`)
+
+By default, every `Set`, `Mutate`, and `Reset` marks the session dirty (and, for
+a shared flow, every subscribed session), even when the state did not change.
+Opt in to an equality check to skip those redundant renders and WebSocket patches:
+
+```go
+var Score = flow.DefineShared("score", 0).WithEqual(func(prev, next int) bool {
+    return prev == next
+})
+
+var Cart = flow.DefineWithActions("cart", CartState{}, buildCartActions).
+    WithEqual(func(prev, next CartState) bool {
+        return prev.Total == next.Total && slices.Equal(prev.Items, next.Items)
+    })
+```
+
+`WithEqual` works on all four constructors and can be chained with
+`WithHistory` in either order. Like `WithHistory`, it returns a fresh definition
+with the same initial state and scope, not a copy of live state; a `nil`
+comparator restores the default behaviour.
+
+When `eq(prev, next)` returns `true`, the write is skipped: the state is not
+stored, no undo snapshot is recorded, and no session is marked dirty. For
+`Mutate`, `prev` is the stored state and `next` is the copy your function
+changed, so compare by value rather than by slice, map, or pointer identity.
+The comparator runs while the flow's state is locked: it must not modify or
+retain its arguments or access the flow.
+
+`next` is only as independent of `prev` as normal flow cloning makes it, the
+same limit that applies to undo snapshots: mutable references hidden behind
+interface values or unexported fields are shared, not copied. If `Mutate`
+changes such storage in place, `prev` changes too, the comparator sees equal
+values, and the write is skipped without a render. With `WithEqual`, use
+acyclic state made of concrete values and exported fields, or replace such
+storage (for example, assign a new slice) instead of modifying it.
 
 ---
 

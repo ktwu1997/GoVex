@@ -2,6 +2,7 @@ package flow
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -395,5 +396,207 @@ func TestSharedActionHistoryFanOutAndConcurrentUse(t *testing.T) {
 	wg.Wait()
 	if dirtyA.Load() != dirtyB.Load() {
 		t.Fatal("all subscribers should receive every shared update")
+	}
+}
+
+func sameCart(a, b cartState) bool {
+	if a.Total != b.Total || len(a.Items) != len(b.Items) || len(a.Meta) != len(b.Meta) {
+		return false
+	}
+	for i := range a.Items {
+		if a.Items[i] != b.Items[i] {
+			return false
+		}
+	}
+	for k, v := range a.Meta {
+		if w, ok := b.Meta[k]; !ok || w != v {
+			return false
+		}
+	}
+	return true
+}
+
+func TestWithEqualSkipsNoOpWrites(t *testing.T) {
+	initial := cartState{Items: []string{"seed"}, Meta: map[string]int{"rev": 0}, Total: 10}
+	ctx := goxrt.NewContext()
+	var dirty int
+	ctx.OnDirty = func() { dirty++ }
+
+	// Without a comparator every write marks the context dirty, even if nothing changed.
+	plain := Define("plain", initial).Use(ctx)
+	plain.Ctrl.Set(initial)
+	plain.Ctrl.Mutate(func(*cartState) {})
+	plain.Ctrl.Reset()
+	if dirty != 3 {
+		t.Fatalf("default flows must keep notifying on every write, got %d", dirty)
+	}
+
+	dirty = 0
+	base := Define("cart", initial).WithEqual(sameCart)
+	for name, def := range map[string]*Flow[cartState]{
+		"WithEqual":             base,
+		"WithEqual.WithHistory": base.WithHistory(5),
+		"WithHistory.WithEqual": Define("cart", initial).WithHistory(5).WithEqual(sameCart),
+	} {
+		dirty = 0
+		h := def.Use(ctx)
+		h.Ctrl.Set(cartState{Items: []string{"seed"}, Meta: map[string]int{"rev": 0}, Total: 10})
+		h.Ctrl.Mutate(func(s *cartState) { s.Total = 10 })
+		h.Ctrl.Mutate(func(s *cartState) {
+			s.Items[0] = "seed"
+			s.Meta["rev"] = 0
+		})
+		h.Ctrl.Reset()
+		h.Ctrl.Batch(func() { h.Ctrl.Set(initial) })
+		if dirty != 0 {
+			t.Fatalf("%s: equal writes must not mark dirty, got %d", name, dirty)
+		}
+		if h.Ctrl.CanUndo() {
+			t.Fatalf("%s: equal writes must not record history", name)
+		}
+
+		h.Ctrl.Mutate(func(s *cartState) { s.Items[0] = "changed" })
+		if dirty != 1 || h.Data.Items[0] != "changed" {
+			t.Fatalf("%s: a real mutation must mark dirty once and refresh Data: dirty=%d data=%+v", name, dirty, h.Data)
+		}
+		h.Ctrl.Set(cartState{Items: []string{"changed"}, Meta: map[string]int{"rev": 0}, Total: 11})
+		h.Ctrl.Reset()
+		if dirty != 3 || h.Data.Total != 10 || h.Data.Items[0] != "seed" {
+			t.Fatalf("%s: unequal Set and Reset must mark dirty: dirty=%d data=%+v", name, dirty, h.Data)
+		}
+		if name != "WithEqual" && !h.Ctrl.CanUndo() {
+			t.Fatalf("%s: chaining must keep history enabled", name)
+		}
+	}
+
+	// Each derived definition starts from the original initial state: no live state is copied.
+	if got := base.Use(goxrt.NewContext()).Data; !sameCart(got, initial) {
+		t.Fatalf("WithEqual must not copy live state, got %+v", got)
+	}
+	// A nil comparator restores the default behaviour.
+	dirty = 0
+	h := base.WithEqual(nil).Use(ctx)
+	h.Ctrl.Set(initial)
+	if dirty != 1 {
+		t.Fatalf("a nil comparator must keep notifying on every write, got %d", dirty)
+	}
+}
+
+type refState struct {
+	Items []string
+	Meta  map[string]int
+	Count *int
+	note  []string
+}
+
+func TestWithEqualInPlaceMutateOfClonedStorageRenders(t *testing.T) {
+	ctx := goxrt.NewContext()
+	var dirty int
+	ctx.OnDirty = func() { dirty++ }
+	n := 1
+	h := Define("refs", refState{
+		Items: []string{"a"},
+		Meta:  map[string]int{"k": 1},
+		Count: &n,
+		note:  []string{"x"},
+	}).WithEqual(func(prev, next refState) bool { return reflect.DeepEqual(prev, next) }).Use(ctx)
+
+	// Exported slice, map, and pointer fields are deep-copied before Mutate, so
+	// in-place changes through them differ from the stored state and render.
+	h.Ctrl.Mutate(func(s *refState) { s.Items[0] = "b" })
+	h.Ctrl.Mutate(func(s *refState) { s.Meta["k"] = 2 })
+	h.Ctrl.Mutate(func(s *refState) { *s.Count = 2 })
+	if dirty != 3 || h.Data.Items[0] != "b" || h.Data.Meta["k"] != 2 || *h.Data.Count != 2 || n != 1 {
+		t.Fatalf("in-place changes to exported fields must not be skipped: dirty=%d data=%+v", dirty, h.Data)
+	}
+
+	// Storage behind unexported fields is shared with the stored state, so the
+	// documented workaround is to replace it rather than modify it in place.
+	h.Ctrl.Mutate(func(s *refState) { s.note = []string{"y"} })
+	if dirty != 4 || h.Ctrl.Get().note[0] != "y" {
+		t.Fatalf("replacing unexported storage must render: dirty=%d", dirty)
+	}
+}
+
+func TestSharedActionFlowWithEqualSkipsFanOut(t *testing.T) {
+	var calls atomic.Int32
+	store := DefineSharedWithActions("presence", 0, func(c Controller[int]) func(int) {
+		return c.Set
+	}).WithEqual(func(prev, next int) bool {
+		calls.Add(1)
+		return prev == next
+	})
+	if !store.IsShared() || store.Name() != "presence" {
+		t.Fatal("WithEqual must keep the name and shared scope")
+	}
+
+	a, b := goxrt.NewContext(), goxrt.NewContext()
+	var dirtyA, dirtyB atomic.Int32
+	a.OnDirty = func() { dirtyA.Add(1) }
+	b.OnDirty = func() { dirtyB.Add(1) }
+	ha, hb := store.Use(a), store.Use(b)
+
+	ha.Actions(0)
+	hb.Ctrl.Mutate(func(v *int) { *v += 0 })
+	if dirtyA.Load() != 0 || dirtyB.Load() != 0 || calls.Load() != 2 {
+		t.Fatalf("no-op shared writes must skip fan-out: a=%d b=%d calls=%d", dirtyA.Load(), dirtyB.Load(), calls.Load())
+	}
+	ha.Actions(1)
+	if dirtyA.Load() != 1 || dirtyB.Load() != 1 {
+		t.Fatalf("a changed shared value must fan out to every subscriber: a=%d b=%d", dirtyA.Load(), dirtyB.Load())
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ha.Actions(1)
+			hb.Ctrl.Mutate(func(v *int) { *v = 1 })
+			if i%2 == 0 {
+				hb.Actions(2)
+				ha.Ctrl.Set(1)
+			}
+			_ = ha.Ctrl.Get()
+		}(i)
+	}
+	wg.Wait()
+	if dirtyA.Load() != dirtyB.Load() {
+		t.Fatal("every shared change must reach all subscribers")
+	}
+	if got := dirtyA.Load(); got < 1 || got > 17 {
+		t.Fatalf("only changing writes may fan out, got %d notifications", got)
+	}
+}
+
+func benchmarkSharedSet(b *testing.B, store *Flow[int]) {
+	h := store.Use(goxrt.NewContext())
+	for i := 0; i < 8; i++ {
+		ctx := goxrt.NewContext()
+		ctx.OnDirty = func() {}
+		store.Use(ctx)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		h.Ctrl.Set(1)
+	}
+}
+
+func BenchmarkSharedSetSameValueDefault(b *testing.B) {
+	benchmarkSharedSet(b, DefineShared("bench", 1))
+}
+
+func BenchmarkSharedSetSameValueWithEqual(b *testing.B) {
+	benchmarkSharedSet(b, DefineShared("bench", 1).WithEqual(func(a, b int) bool { return a == b }))
+}
+
+func BenchmarkMutateNoOpWithEqual(b *testing.B) {
+	initial := cartState{Items: []string{"a", "b"}, Meta: map[string]int{"rev": 1}, Total: 3}
+	h := Define("bench", initial).WithEqual(sameCart).Use(goxrt.NewContext())
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		h.Ctrl.Mutate(func(s *cartState) { s.Total = 3 })
 	}
 }

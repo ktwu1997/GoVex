@@ -113,7 +113,7 @@ func (h *DerivedHandle[R]) Sync() {
 	}
 }
 
-// Readable is implemented by Flow, ActionFlow, and DerivedFlow so any flow can feed Derived/Derived2.
+// Readable is implemented by Flow, ActionFlow, and DerivedFlow so any flow can feed Derived/Derived2/Derived3.
 type Readable[S any] interface {
 	readFor(ctx *goxrt.Context) S
 }
@@ -129,6 +129,7 @@ type Flow[S any] struct {
 	name       string
 	initial    S
 	maxHistory int
+	equal      func(prev, next S) bool
 	shared     *cell[S]
 
 	mu   sync.RWMutex
@@ -137,23 +138,44 @@ type Flow[S any] struct {
 
 // Define declares a session-isolated flow backed by each session's Context vault.
 func Define[S any](name string, initial S) *Flow[S] {
-	return newFlow(name, initial, false, 0)
+	return newFlow(name, initial, false, 0, nil)
 }
 
 // DefineShared declares a shared multi-session flow whose updates fan out in real time across subscribers.
 func DefineShared[S any](name string, initial S) *Flow[S] {
-	return newFlow(name, initial, true, 0)
+	return newFlow(name, initial, true, 0, nil)
 }
 
 // WithHistory returns a new flow definition with the same name, initial state,
-// and session scope. It does not copy live state or subscribers.
+// session scope, and equality comparator. It does not copy live state or subscribers.
 // A nonpositive maxSteps disables history.
 func (f *Flow[S]) WithHistory(maxSteps int) *Flow[S] {
-	return newFlow(f.name, f.initial, f.IsShared(), maxSteps)
+	return newFlow(f.name, f.initial, f.IsShared(), maxSteps, f.equal)
 }
 
-func newFlow[S any](name string, initial S, shared bool, maxSteps int) *Flow[S] {
-	f := &Flow[S]{name: name, initial: cloneValue(initial), maxHistory: maxSteps}
+// WithEqual returns a new flow definition with the same name, initial state,
+// session scope, and history limit that skips writes for which eq(prev, next)
+// returns true: Set, Mutate, and Reset then store nothing, record no history,
+// and mark no session dirty (no shared fan-out). It does not copy live state
+// or subscribers. A nil eq restores the default of notifying on every write.
+//
+// eq runs while the flow's state is locked, so it must not modify or retain
+// its arguments or access the flow. For Mutate, prev is the stored state and
+// next is the mutated copy, so eq should compare by value, not by slice, map,
+// or pointer identity.
+//
+// next is only as independent of prev as normal flow cloning makes it:
+// mutable references hidden behind interface values or unexported fields are
+// shared, not copied. Changing such storage in place changes prev as well, so
+// eq sees equal values and the write is skipped without a render. Keep mutable
+// data in exported fields of concrete type, or replace such storage instead of
+// modifying it.
+func (f *Flow[S]) WithEqual(eq func(prev, next S) bool) *Flow[S] {
+	return newFlow(f.name, f.initial, f.IsShared(), f.maxHistory, eq)
+}
+
+func newFlow[S any](name string, initial S, shared bool, maxSteps int, eq func(prev, next S) bool) *Flow[S] {
+	f := &Flow[S]{name: name, initial: cloneValue(initial), maxHistory: maxSteps, equal: eq}
 	if shared {
 		f.shared = f.newCell()
 		f.subs = make(map[*goxrt.Context]struct{})
@@ -263,18 +285,25 @@ func (f *Flow[S]) mutateFor(ctx *goxrt.Context, fn func(*S)) {
 }
 
 func (f *Flow[S]) write(ctx *goxrt.Context, next func(S) S) {
-	f.cellFor(ctx).write(next)
-	f.notify(ctx)
+	if f.cellFor(ctx).write(next, f.equal) {
+		f.notify(ctx)
+	}
 }
 
-func (c *cell[S]) write(next func(S) S) {
+// write stores next(current) and reports whether it did; it stores nothing
+// when equal reports the new value equal to the current one.
+func (c *cell[S]) write(next func(S) S, equal func(prev, next S) bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	value := next(c.val)
+	if equal != nil && equal(c.val, value) {
+		return false
+	}
 	if c.history != nil {
 		c.history.record(c.val)
 	}
 	c.val = value
+	return true
 }
 
 func (f *Flow[S]) stepFor(ctx *goxrt.Context, redo bool) bool {
@@ -365,6 +394,12 @@ func DefineSharedWithActions[S, A any](name string, initial S, build func(ctrl C
 // See Flow.WithHistory for the lifetime and capacity rules.
 func (af *ActionFlow[S, A]) WithHistory(maxSteps int) *ActionFlow[S, A] {
 	return &ActionFlow[S, A]{core: af.core.WithHistory(maxSteps), build: af.build}
+}
+
+// WithEqual returns a new action flow definition that skips no-op writes.
+// See Flow.WithEqual for the comparison and lifetime rules.
+func (af *ActionFlow[S, A]) WithEqual(eq func(prev, next S) bool) *ActionFlow[S, A] {
+	return &ActionFlow[S, A]{core: af.core.WithEqual(eq), build: af.build}
 }
 
 // Name returns the flow identifier.

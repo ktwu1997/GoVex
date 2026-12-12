@@ -2,8 +2,13 @@
 
 The GoVex CLI includes a language server for `.gox` files. These examples
 start it with `govex lsp` over standard input and output. They configure
-language-server features (completion, hover, go-to-definition, and
-diagnostics), not GoX syntax highlighting.
+language-server features (completion, hover, go-to-definition,
+diagnostics, and quick fixes), not GoX syntax highlighting.
+
+Quick fixes are LSP code actions on Vex diagnostics: `W033` offers to turn a
+stale `name := expr` or `var name [type] = expr` into `derived name [type] = expr`,
+and `E031` offers to add `export` to the component or `routes` block in the
+file that declares it.
 
 [Install the GoVex CLI](getting-started.md#installation) and make sure
 `govex` is on your editor's `PATH`. For Go-aware completion, hover, and

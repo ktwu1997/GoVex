@@ -1156,3 +1156,326 @@ export component App() { return <div /> }
 		t.Errorf("expected govex/flow completion inside Go import block, got: %+v", impItems)
 	}
 }
+
+// readRPCOutput parses every Content-Length framed JSON-RPC message written to out and resets it.
+func readRPCOutput(t *testing.T, out *bytes.Buffer) []map[string]any {
+	t.Helper()
+	var msgs []map[string]any
+	r := bufio.NewReader(bytes.NewReader(out.Bytes()))
+	for {
+		n := -1
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				out.Reset()
+				return msgs
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break
+			}
+			fmt.Sscanf(line, "Content-Length: %d", &n)
+		}
+		if n < 0 {
+			t.Fatalf("missing Content-Length in server output")
+		}
+		body := make([]byte, n)
+		if _, err := io.ReadFull(r, body); err != nil {
+			t.Fatalf("short JSON-RPC body: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatalf("invalid JSON-RPC body %s: %v", body, err)
+		}
+		msgs = append(msgs, m)
+	}
+}
+
+// openForCodeActions stores text as an open document and returns the diagnostics the server publishes for it.
+func openForCodeActions(t *testing.T, srv *Server, out *bytes.Buffer, uri, text string) []any {
+	t.Helper()
+	srv.docs[uri] = text
+	srv.publishDiagnostics(uri, text, false)
+	for _, m := range readRPCOutput(t, out) {
+		if m["method"] != "textDocument/publishDiagnostics" {
+			continue
+		}
+		params, _ := m["params"].(map[string]any)
+		if params["uri"] != uri {
+			continue
+		}
+		diags, _ := params["diagnostics"].([]any)
+		return diags
+	}
+	t.Fatalf("no publishDiagnostics notification for %s", uri)
+	return nil
+}
+
+// requestCodeActions sends a textDocument/codeAction request through the message handler and returns its result.
+func requestCodeActions(t *testing.T, srv *Server, out *bytes.Buffer, uri string, diags []any) []any {
+	t.Helper()
+	params, _ := json.Marshal(map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+		"range": map[string]any{
+			"start": map[string]any{"line": 0, "character": 0},
+			"end":   map[string]any{"line": 0, "character": 0},
+		},
+		"context": map[string]any{"diagnostics": diags},
+	})
+	srv.handleMessage(rpcMessage{JSONRPC: "2.0", ID: json.RawMessage("42"), Method: "textDocument/codeAction", Params: params})
+	for _, m := range readRPCOutput(t, out) {
+		if id, ok := m["id"].(float64); !ok || id != 42 {
+			continue
+		}
+		actions, ok := m["result"].([]any)
+		if !ok {
+			t.Fatalf("codeAction result is not an array: %#v", m["result"])
+		}
+		return actions
+	}
+	t.Fatalf("no response to textDocument/codeAction")
+	return nil
+}
+
+func diagnosticsWithCode(diags []any, code string) []any {
+	var out []any
+	for _, d := range diags {
+		if m, ok := d.(map[string]any); ok && m["code"] == code {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// applyTextEdits applies LSP text edits (UTF-16 positions) to text.
+func applyTextEdits(t *testing.T, text string, edits []any) string {
+	t.Helper()
+	lines := strings.SplitAfter(text, "\n")
+	offset := func(pos map[string]any) int {
+		line := int(pos["line"].(float64))
+		char := int(pos["character"].(float64))
+		if line >= len(lines) {
+			t.Fatalf("edit line %d out of range", line)
+		}
+		base := 0
+		for _, l := range lines[:line] {
+			base += len(l)
+		}
+		units := 0
+		for i, r := range lines[line] {
+			if units == char {
+				return base + i
+			}
+			if r >= 0x10000 {
+				units += 2
+			} else {
+				units++
+			}
+		}
+		if units == char {
+			return base + len(lines[line])
+		}
+		t.Fatalf("edit character %d out of range on line %d", char, line)
+		return 0
+	}
+	type span struct {
+		start, end int
+		newText    string
+	}
+	var spans []span
+	for _, e := range edits {
+		em := e.(map[string]any)
+		rng := em["range"].(map[string]any)
+		spans = append(spans, span{
+			start:   offset(rng["start"].(map[string]any)),
+			end:     offset(rng["end"].(map[string]any)),
+			newText: em["newText"].(string),
+		})
+	}
+	for i := len(spans) - 1; i >= 0; i-- {
+		for j := 0; j < i; j++ {
+			if spans[j].start > spans[j+1].start {
+				spans[j], spans[j+1] = spans[j+1], spans[j]
+			}
+		}
+	}
+	for i := len(spans) - 1; i >= 0; i-- {
+		s := spans[i]
+		text = text[:s.start] + s.newText + text[s.end:]
+	}
+	return text
+}
+
+// onlyQuickFix checks the shared shape of a quick fix and returns its edits for uri.
+func onlyQuickFix(t *testing.T, actions []any, diag any, uri string) []any {
+	t.Helper()
+	if len(actions) != 1 {
+		t.Fatalf("expected exactly 1 code action, got %d: %#v", len(actions), actions)
+	}
+	action := actions[0].(map[string]any)
+	if action["kind"] != "quickfix" {
+		t.Errorf("code action kind = %v, want quickfix", action["kind"])
+	}
+	if action["isPreferred"] != true {
+		t.Errorf("expected isPreferred quick fix, got %#v", action["isPreferred"])
+	}
+	if title, _ := action["title"].(string); title == "" {
+		t.Errorf("expected a code action title")
+	}
+	echoed, _ := action["diagnostics"].([]any)
+	gotDiag, _ := json.Marshal(echoed)
+	wantDiag, _ := json.Marshal([]any{diag})
+	if string(gotDiag) != string(wantDiag) {
+		t.Errorf("code action diagnostics = %s, want %s", gotDiag, wantDiag)
+	}
+	edit, _ := action["edit"].(map[string]any)
+	changes, _ := edit["changes"].(map[string]any)
+	if len(changes) != 1 {
+		t.Fatalf("expected edits for exactly one document, got %#v", changes)
+	}
+	edits, ok := changes[uri].([]any)
+	if !ok || len(edits) == 0 {
+		t.Fatalf("expected edits keyed by %s, got %#v", uri, changes)
+	}
+	return edits
+}
+
+func TestInitializeAdvertisesCodeActionProvider(t *testing.T) {
+	var out bytes.Buffer
+	srv := NewServer(bytes.NewBuffer(nil), &out)
+	srv.gopls = nil
+	srv.handleMessage(rpcMessage{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "initialize", Params: json.RawMessage("{}")})
+	msgs := readRPCOutput(t, &out)
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 initialize response, got %d", len(msgs))
+	}
+	result, _ := msgs[0]["result"].(map[string]any)
+	caps, _ := result["capabilities"].(map[string]any)
+	if caps["codeActionProvider"] != true {
+		t.Fatalf("expected codeActionProvider: true in capabilities, got: %#v", caps)
+	}
+}
+
+func TestCodeActionQuickFixW033(t *testing.T) {
+	var out bytes.Buffer
+	srv := NewServer(bytes.NewBuffer(nil), &out)
+	srv.gopls = nil
+	appPath := filepath.Join(t.TempDir(), "App.gox")
+	uri := pathToFileURI(appPath)
+
+	src := "mod app\n\nexport component App() {\n\tstate selected = 0\n\tprojects := []string{\"A\", \"B\"}\n\tselectedProject := projects[selected]\n\tvar label string = \"Projet \" + projects[selected] // é\n\treturn <div>{selectedProject}{label}</div>\n}\n"
+	diags := openForCodeActions(t, srv, &out, uri, src)
+	w033 := diagnosticsWithCode(diags, "W033")
+	if len(w033) != 2 {
+		t.Fatalf("expected W033 diagnostics for both stale declarations, got: %#v", diags)
+	}
+
+	// `name := expr` -> `derived name = expr`
+	edits := onlyQuickFix(t, requestCodeActions(t, srv, &out, uri, w033[:1]), w033[0], uri)
+	fixed := applyTextEdits(t, src, edits)
+	if want := strings.Replace(src, "\tselectedProject := projects[selected]", "\tderived selectedProject = projects[selected]", 1); fixed != want {
+		t.Fatalf("unexpected W033 fix result:\n%s\nwant:\n%s", fixed, want)
+	}
+
+	// `var name type = expr` -> `derived name type = expr`
+	edits = onlyQuickFix(t, requestCodeActions(t, srv, &out, uri, w033[1:2]), w033[1], uri)
+	fixed = applyTextEdits(t, fixed, edits)
+	if !strings.Contains(fixed, "\tderived label string = \"Projet \" + projects[selected] // é\n") {
+		t.Fatalf("unexpected typed W033 fix result:\n%s", fixed)
+	}
+	for _, d := range ValidateDocument(appPath, fixed) {
+		t.Errorf("expected no diagnostics after applying both quick fixes, got: %+v", d)
+	}
+
+	// A line that no longer matches the diagnostic gets no edit.
+	srv.docs[uri] = strings.Replace(src, "selectedProject := projects[selected]", "other := projects[selected]", 1)
+	if actions := requestCodeActions(t, srv, &out, uri, w033[:1]); len(actions) != 0 {
+		t.Fatalf("expected no code action for a changed line, got: %#v", actions)
+	}
+
+	// Several statements on one line cannot be moved into a single derived expression.
+	multiSrc := strings.Replace(src, "selectedProject := projects[selected]", "selectedProject := projects[selected]; _ = selectedProject", 1)
+	multiDiags := diagnosticsWithCode(openForCodeActions(t, srv, &out, uri, multiSrc), "W033")
+	if len(multiDiags) == 0 {
+		t.Fatalf("expected W033 for the multi-statement line")
+	}
+	if actions := requestCodeActions(t, srv, &out, uri, multiDiags[:1]); len(actions) != 0 {
+		t.Fatalf("expected no code action for a multi-statement line, got: %#v", actions)
+	}
+}
+
+func TestCodeActionQuickFixE031ExportsTargetComponent(t *testing.T) {
+	var out bytes.Buffer
+	srv := NewServer(bytes.NewBuffer(nil), &out)
+	srv.gopls = nil
+	dir := t.TempDir()
+	uiDir := filepath.Join(dir, "core", "components")
+	_ = os.MkdirAll(uiDir, 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "_mod.gox"), []byte(`map { ui -> "./core/components/" }`), 0o644)
+	headerPath := filepath.Join(uiDir, "Header.gox")
+	headerSrc := "mod ui\n\ncomponent Header() { return <h1 /> }\n"
+	_ = os.WriteFile(headerPath, []byte(headerSrc), 0o644)
+	headerURI := pathToFileURI(headerPath)
+
+	appPath := filepath.Join(dir, "core", "App.gox")
+	appURI := pathToFileURI(appPath)
+	appSrc := "mod app\nfrom \"ui\" use { Header }\nexport component App() { return <Header /> }\n"
+	e031 := diagnosticsWithCode(openForCodeActions(t, srv, &out, appURI, appSrc), "E031")
+	if len(e031) != 1 {
+		t.Fatalf("expected 1 E031 diagnostic, got: %#v", e031)
+	}
+
+	edits := onlyQuickFix(t, requestCodeActions(t, srv, &out, appURI, e031), e031[0], headerURI)
+	exported := applyTextEdits(t, headerSrc, edits)
+	if want := "mod ui\n\nexport component Header() { return <h1 /> }\n"; exported != want {
+		t.Fatalf("unexpected E031 fix result:\n%s\nwant:\n%s", exported, want)
+	}
+	_ = os.WriteFile(headerPath, []byte(exported), 0o644)
+	if d := ValidateDocument(appPath, appSrc); d.ContainsCode("E031") {
+		t.Fatalf("expected E031 to be resolved after applying the fix, got: %+v", d)
+	}
+	_ = os.WriteFile(headerPath, []byte(headerSrc), 0o644)
+
+	// An open, edited buffer of the target file whose line no longer matches gets no edit.
+	srv.docs[headerURI] = "mod ui\n\n// moved\ncomponent Header() { return <h1 /> }\n"
+	if actions := requestCodeActions(t, srv, &out, appURI, e031); len(actions) != 0 {
+		t.Fatalf("expected no code action when the target buffer changed, got: %#v", actions)
+	}
+	delete(srv.docs, headerURI)
+
+	// Unexported `routes` blocks get the same fix.
+	adminDir := filepath.Join(dir, "core", "admin")
+	_ = os.MkdirAll(adminDir, 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "_mod.gox"), []byte("map {\n    ui -> \"./core/components/\"\n    admin -> \"./core/admin/\"\n}"), 0o644)
+	routerPath := filepath.Join(adminDir, "router.gox")
+	routerSrc := "mod __route__\nfrom \"ui\" use { Header }\n\nroutes AdminRoutes {\n\t\"/\" -> Header\n}\n"
+	_ = os.WriteFile(routerPath, []byte(routerSrc), 0o644)
+	_ = os.WriteFile(headerPath, []byte(exported), 0o644)
+	routesSrc := "mod app\nfrom \"admin\" use { AdminRoutes }\nexport component App() { return <div /> }\n"
+	routesDiags := diagnosticsWithCode(openForCodeActions(t, srv, &out, appURI, routesSrc), "E031")
+	if len(routesDiags) != 1 {
+		t.Fatalf("expected 1 E031 diagnostic for unexported routes, got: %#v", routesDiags)
+	}
+	edits = onlyQuickFix(t, requestCodeActions(t, srv, &out, appURI, routesDiags), routesDiags[0], pathToFileURI(routerPath))
+	if got, want := applyTextEdits(t, routerSrc, edits), strings.Replace(routerSrc, "\nroutes AdminRoutes", "\nexport routes AdminRoutes", 1); got != want {
+		t.Fatalf("unexpected routes E031 fix result:\n%s\nwant:\n%s", got, want)
+	}
+
+	// Diagnostics without a supported fix get no code action.
+	e001 := diagnosticsWithCode(openForCodeActions(t, srv, &out, appURI, "mod app\nfrom \"uii\" use { Header }\nexport component App() { return <div /> }\n"), "E001")
+	if len(e001) == 0 {
+		t.Fatalf("expected an E001 diagnostic")
+	}
+	if actions := requestCodeActions(t, srv, &out, appURI, e001); len(actions) != 0 {
+		t.Fatalf("expected no code action for E001, got: %#v", actions)
+	}
+}
+
+func TestUTF16Len(t *testing.T) {
+	cases := map[string]int{"": 0, "\t": 1, "é": 1, "名前": 2, "𝄞": 2, "a𝄞b": 4}
+	for in, want := range cases {
+		if got := utf16Len(in); got != want {
+			t.Errorf("utf16Len(%q) = %d, want %d", in, got, want)
+		}
+	}
+}

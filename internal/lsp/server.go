@@ -79,6 +79,7 @@ func (s *Server) handleMessage(msg rpcMessage) bool {
 				},
 				"hoverProvider":      true,
 				"definitionProvider": true,
+				"codeActionProvider": true,
 			},
 			"serverInfo": map[string]any{
 				"name":    "gox-lsp",
@@ -185,6 +186,22 @@ func (s *Server) handleMessage(msg rpcMessage) bool {
 		if json.Unmarshal(msg.Params, &p) == nil {
 			s.sendResponse(msg.ID, s.definition(p.TextDocument.URI, p.Position.Line, p.Position.Character))
 		}
+
+	case "textDocument/codeAction":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+			Context struct {
+				Diagnostics []json.RawMessage `json:"diagnostics"`
+				Only        []string          `json:"only"`
+			} `json:"context"`
+		}
+		actions := []codeAction{}
+		if json.Unmarshal(msg.Params, &p) == nil {
+			actions = s.codeActions(p.TextDocument.URI, p.Context.Diagnostics, p.Context.Only)
+		}
+		s.sendResponse(msg.ID, actions)
 	}
 	return false
 }

@@ -187,3 +187,87 @@ func TestNumericBinds(t *testing.T) {
 		t.Fatalf("test compiled component against embedded SDK: %v\n%s", err, out)
 	}
 }
+
+func TestEmbeddedSDKHiddenBindHarness(t *testing.T) {
+	dir := t.TempDir()
+	core := filepath.Join(dir, "core")
+	if err := os.MkdirAll(core, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app := `mod app
+export component App() {
+    state show = false
+    state secret = ""
+    return (
+        <div>
+            <input type="checkbox" aria-label="Show" bind:live={show} />
+            @go(
+                if show {
+                    <input aria-label="Secret" bind={secret} />
+                }
+            )
+            <p>secret={secret}</p>
+        </div>
+    )
+}
+`
+	if err := os.WriteFile(filepath.Join(core, "App.gox"), []byte(app), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewBuilder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.ForceEmbeddedSDK = true
+	if _, err := b.Build(filepath.Join(dir, "app"), false); err != nil {
+		t.Fatal(err)
+	}
+
+	test := `package app
+
+import (
+    "strings"
+    "testing"
+
+    goxrt "github.com/newoxanamerym/GoVex/pkg/runtime"
+)
+
+func TestHiddenBind(t *testing.T) {
+    h, err := goxrt.MountTestComponent(func(ctx *goxrt.Context) goxrt.Component {
+        return NewApp(ctx)
+    }, nil)
+    if err != nil { t.Fatal(err) }
+    render := func(want string) {
+        t.Helper()
+        if err := h.Render(); err != nil { t.Fatal(err) }
+        if !strings.Contains(h.RenderedHTML(), want) {
+            t.Fatalf("expected %q in %s", want, h.RenderedHTML())
+        }
+    }
+    if h.SetBind("secret", "crafted") {
+        t.Fatalf("hidden input accepted a bind: %s", h.RenderedHTML())
+    }
+    render("secret=</p>")
+
+    if !h.SetBind("show", "true") { t.Fatal("missing show binder") }
+    render("data-gox-bind=\"secret\"")
+    if !h.SetBind("secret", "Ada") { t.Fatal("visible input rejected its bind") }
+    render("secret=Ada</p>")
+
+    h.SetBind("show", "false")
+    render("secret=Ada</p>")
+    if h.SetBind("secret", "crafted") {
+        t.Fatalf("input hidden again accepted a bind: %s", h.RenderedHTML())
+    }
+    render("secret=Ada</p>")
+}
+`
+	if err := os.WriteFile(filepath.Join(b.GenDir, "app", "app_hidden_bind_test.go"), []byte(test), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "test", "-count=1", "./gen/app")
+	cmd.Dir = b.WorkDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("test compiled component against embedded SDK: %v\n%s", err, out)
+	}
+}

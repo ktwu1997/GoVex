@@ -47,9 +47,11 @@ func (c *compiler) emitComponent(comp *parser.Component) error {
 	c.buf.WriteString("\t}\n")
 	fmt.Fprintf(&c.buf, "\tcomp := &%s{Ctx: ctx}\n\n", structName)
 
+	c.stateNames = make(map[string]bool, len(comp.States))
 	c.boolStates = make(map[string]bool, len(comp.States))
 	c.numericStates = make(map[string]string)
 	for _, st := range comp.States {
+		c.stateNames[st.Name] = true
 		t := strings.TrimSpace(st.Type)
 		initVal := strings.TrimSpace(st.Init)
 		if t == "bool" || initVal == "true" || initVal == "false" {
@@ -59,7 +61,7 @@ func (c *compiler) emitComponent(comp *parser.Component) error {
 		}
 	}
 
-	// Pre-render the main view into a buffer so we discover all bind={...} fields and event handlers
+	// Pre-render the main view into a buffer so we discover child components and event handlers
 	var viewBuf bytes.Buffer
 	if err := c.emitView(&viewBuf, comp.View); err != nil {
 		return err
@@ -88,25 +90,6 @@ func (c *compiler) emitComponent(comp *parser.Component) error {
 			fmt.Fprintf(&c.buf, "\t%s := %s\n", st.Name, st.Init)
 		}
 		fmt.Fprintf(&c.buf, "\t_ = %s\n", st.Name)
-		if c.boundFields[st.Name] {
-			// Numeric setters ignore input that does not parse (e.g. "" or "-" while typing) and keep the last valid value.
-			switch {
-			case c.boolStates[st.Name]:
-				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { %s = (v == \"true\") })\n", st.Name, st.Name)
-			case c.numericStates[st.Name] == "int":
-				c.usesStrconv = true
-				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { if __n, __err := strconv.Atoi(v); __err == nil { %s = __n } })\n", st.Name, st.Name)
-			case c.numericStates[st.Name] == "int64":
-				c.usesStrconv = true
-				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { if __n, __err := strconv.ParseInt(v, 10, 64); __err == nil { %s = __n } })\n", st.Name, st.Name)
-			case c.numericStates[st.Name] == "float64":
-				c.usesStrconv = true
-				c.usesMath = true
-				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { if __f, __err := strconv.ParseFloat(v, 64); __err == nil && !math.IsNaN(__f) && !math.IsInf(__f, 0) { %s = __f } })\n", st.Name, st.Name)
-			default:
-				fmt.Fprintf(&c.buf, "\tctx.RegisterBinder(%q, func(v string) { %s = v })\n", st.Name, st.Name)
-			}
-		}
 	}
 	if len(comp.States) > 0 {
 		c.buf.WriteByte('\n')
@@ -170,6 +153,27 @@ func (c *compiler) emitComponent(comp *parser.Component) error {
 	c.buf.WriteString("\treturn comp\n")
 	c.buf.WriteString("}\n")
 	return nil
+}
+
+// binderSetter returns the Go func literal that parses client input into bound state `name`.
+// Numeric setters ignore input that does not parse (e.g. "" or "-" while typing) and keep the last valid value.
+func (c *compiler) binderSetter(name string) string {
+	switch {
+	case c.boolStates[name]:
+		return fmt.Sprintf("func(v string) { %s = (v == \"true\") }", name)
+	case c.numericStates[name] == "int":
+		c.usesStrconv = true
+		return fmt.Sprintf("func(v string) { if __n, __err := strconv.Atoi(v); __err == nil { %s = __n } }", name)
+	case c.numericStates[name] == "int64":
+		c.usesStrconv = true
+		return fmt.Sprintf("func(v string) { if __n, __err := strconv.ParseInt(v, 10, 64); __err == nil { %s = __n } }", name)
+	case c.numericStates[name] == "float64":
+		c.usesStrconv = true
+		c.usesMath = true
+		return fmt.Sprintf("func(v string) { if __f, __err := strconv.ParseFloat(v, 64); __err == nil && !math.IsNaN(__f) && !math.IsInf(__f, 0) { %s = __f } }", name)
+	default:
+		return fmt.Sprintf("func(v string) { %s = v }", name)
+	}
 }
 
 func (c *compiler) collectCSS(comp *parser.Component) string {

@@ -88,7 +88,9 @@ go test ./gen/app
 ```
 
 `SetBind` updates an input without rendering, like the browser's bind flush
-before an event. `Dispatch` uses the current handler ID from `data-gox-on-*`
+before an event, and returns false for an input that was not in the last
+render, such as one inside a false `@go(if ...)` branch.
+`Dispatch` uses the current handler ID from `data-gox-on-*`
 and renders again after it runs. Call `Render` explicitly if you only changed
 a bound value. Treat render errors as test failures before dispatching again.
 `CollectedCSS` includes the component's styles and the current render's dynamic

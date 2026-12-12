@@ -141,8 +141,6 @@ func TestWriteClassAndStyleResponsiveAndPlain(t *testing.T) {
 
 func TestHandlerPruningOnBeginRender(t *testing.T) {
 	ctx := NewContext()
-	boundVal := ""
-	ctx.RegisterBinder("input", func(v string) { boundVal = v })
 
 	// Render 1 registers 3 handlers
 	ctx.BeginRender()
@@ -169,8 +167,39 @@ func TestHandlerPruningOnBeginRender(t *testing.T) {
 	if !ctx.Dispatch("evt_1", nil) {
 		t.Errorf("expected active handler evt_1 to return true on Dispatch")
 	}
-	if !ctx.SetBind("input", "hello") || boundVal != "hello" {
-		t.Errorf("expected binder to persist across BeginRender, got boundVal=%q", boundVal)
+}
+
+func TestBinderPruningOnBeginRender(t *testing.T) {
+	ctx := NewContext()
+	var name, secret string
+	render := func(showSecret bool) {
+		ctx.BeginRender()
+		ctx.RegisterBinder("name", func(v string) { name = v })
+		if showSecret {
+			ctx.RegisterBinder("secret", func(v string) { secret = v })
+		}
+		ctx.EndRender()
+	}
+
+	// Render 1 shows both inputs, so both accept client values.
+	render(true)
+	if !ctx.SetBind("secret", "typed") || secret != "typed" {
+		t.Fatalf("expected rendered binder secret to accept input, got %q", secret)
+	}
+
+	// Render 2 hides the secret input (e.g. a false @go(if ...) branch): its binder must be pruned.
+	render(false)
+	if ctx.SetBind("secret", "crafted") || secret != "typed" {
+		t.Fatalf("expected binder not rendered in the last pass to be rejected, got %q", secret)
+	}
+	if !ctx.SetBind("name", "Ada") || name != "Ada" {
+		t.Fatalf("expected binder re-registered in the last pass to stay active, got %q", name)
+	}
+
+	// Render 3 shows it again.
+	render(true)
+	if !ctx.SetBind("secret", "again") || secret != "again" {
+		t.Fatalf("expected binder to be active again once rendered, got %q", secret)
 	}
 }
 

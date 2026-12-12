@@ -1,6 +1,7 @@
 package vex
 
 import (
+	"fmt"
 	"go/parser"
 	"go/token"
 	"os"
@@ -1296,29 +1297,29 @@ export component App() {
 
 	for _, want := range []string{
 		`if __n, __err := strconv.Atoi(v); __err == nil {
-			qty = __n
-		}`,
+				qty = __n
+			}`,
 		`if __n, __err := strconv.Atoi(v); __err == nil {
-			offset = __n
-		}`,
+				offset = __n
+			}`,
 		`if __n, __err := strconv.Atoi(v); __err == nil {
-			count = __n
-		}`,
+				count = __n
+			}`,
 		`if __n, __err := strconv.ParseInt(v, 10, 64); __err == nil {
-			total = __n
-		}`,
+				total = __n
+			}`,
 		`if __n, __err := strconv.ParseInt(v, 10, 64); __err == nil {
-			big = __n
-		}`,
+				big = __n
+			}`,
 		`if __f, __err := strconv.ParseFloat(v, 64); __err == nil && !math.IsNaN(__f) && !math.IsInf(__f, 0) {
-			volume = __f
-		}`,
+				volume = __f
+			}`,
 		`if __f, __err := strconv.ParseFloat(v, 64); __err == nil && !math.IsNaN(__f) && !math.IsInf(__f, 0) {
-			price = __f
-		}`,
+				price = __f
+			}`,
 		`if __f, __err := strconv.ParseFloat(v, 64); __err == nil && !math.IsNaN(__f) && !math.IsInf(__f, 0) {
-			ratio = __f
-		}`,
+				ratio = __f
+			}`,
 		`func(v string) { name = v }`,
 		`func(v string) { agree = (v == "true") }`,
 		`goxrt.WriteAttr(w, "value", qty)`,
@@ -1407,6 +1408,85 @@ export component App() {
 		if !strings.Contains(code, want) {
 			t.Fatalf("expected %q in compiled code:\n%s", want, code)
 		}
+	}
+}
+
+func TestBindRegistersBinderInRenderPath(t *testing.T) {
+	opts := DefaultOptions()
+	opts.SourceFile = "App.gox"
+
+	src := `mod app
+
+export component App() {
+	state show = false
+	state secret = ""
+	state tags = []string{"a", "b"}
+	state note = ""
+
+	return (
+		<div>
+			<input type="checkbox" bind:live={show} />
+			@go(
+				if show {
+					<input bind={secret} />
+				}
+			)
+			@go(
+				for range tags {
+					<input bind={note} />
+				}
+			)
+		</div>
+	)
+}
+`
+	outBytes, err := CompileSource(src, opts)
+	if err != nil {
+		t.Fatalf("CompileSource failed: %v", err)
+	}
+	code := string(outBytes)
+	if _, parseErr := parser.ParseFile(token.NewFileSet(), "", code, 0); parseErr != nil {
+		t.Fatalf("compiled Go output failed go/parser.ParseFile: %v\n%s", parseErr, code)
+	}
+
+	renderIdx := strings.Index(code, "comp.render = func(w io.Writer) error {")
+	if renderIdx == -1 {
+		t.Fatalf("missing render closure:\n%s", code)
+	}
+	for _, name := range []string{"show", "secret", "note"} {
+		reg := fmt.Sprintf("ctx.RegisterBinder(%q, ", name)
+		if n := strings.Count(code, reg); n != 1 {
+			t.Fatalf("expected exactly one %s, got %d:\n%s", reg, n, code)
+		}
+		regIdx := strings.Index(code, reg)
+		attrIdx := strings.Index(code, fmt.Sprintf("goxrt.WriteAttr(w, \"data-gox-bind\", %q)", name))
+		// The binder is registered during render, right where its input is emitted, not once in the constructor.
+		if regIdx < renderIdx || attrIdx == -1 || regIdx > attrIdx {
+			t.Fatalf("expected %s inside the render closure before its data-gox-bind attr:\n%s", reg, code)
+		}
+	}
+	// The hidden-able binder must live inside the conditional branch that renders its input.
+	ifIdx := strings.Index(code[renderIdx:], "if show {")
+	if ifIdx == -1 || renderIdx+ifIdx > strings.Index(code, `ctx.RegisterBinder("secret", `) {
+		t.Fatalf("expected secret binder inside the if show branch:\n%s", code)
+	}
+	forIdx := strings.Index(code[renderIdx:], "for range tags {")
+	if forIdx == -1 || renderIdx+forIdx > strings.Index(code, `ctx.RegisterBinder("note", `) {
+		t.Fatalf("expected note binder inside the loop body:\n%s", code)
+	}
+	// Binding a non-state expression still registers no binder.
+	nonState := `mod app
+
+export component App(label string) {
+	return <input bind={label} />
+}
+`
+	nonStateBytes, err := CompileSource(nonState, opts)
+	if err != nil {
+		t.Fatalf("CompileSource failed: %v", err)
+	}
+	if strings.Contains(string(nonStateBytes), "RegisterBinder") {
+		t.Fatalf("non-state bind must not register a binder:\n%s", nonStateBytes)
 	}
 }
 

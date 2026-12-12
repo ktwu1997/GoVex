@@ -405,6 +405,104 @@ func TestWebSocketReconnectRecoverPreservesBinds(t *testing.T) {
 	}
 }
 
+// hiddenBindTestComp renders its secret input (and registers that binder) only while show is
+// true, the way Vex code for `@go(if show) { <input bind={secret} /> }` does.
+type hiddenBindTestComp struct {
+	ctx    *goxrt.Context
+	show   bool
+	secret string
+	ticks  int
+}
+
+func (c *hiddenBindTestComp) Render(w io.Writer) error {
+	c.ctx.RegisterBinder("show", func(v string) { c.show = v == "true" })
+	c.ctx.RegisterHandler("tick", func(_ []any) { c.ticks++ })
+	if _, err := io.WriteString(w, `<div><input type="checkbox" data-gox-bind="show" />`); err != nil {
+		return err
+	}
+	if c.show {
+		c.ctx.RegisterBinder("secret", func(v string) { c.secret = v })
+		if _, err := fmt.Fprintf(w, `<input data-gox-bind="secret" value=%q />`, c.secret); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(w, `<p>show:%t|secret:%s|ticks:%d</p></div>`, c.show, c.secret, c.ticks)
+	return err
+}
+
+func TestWebSocketRejectsBindsForHiddenInputs(t *testing.T) {
+	app := New("HiddenBind", func(ctx *goxrt.Context) goxrt.Component {
+		return &hiddenBindTestComp{ctx: ctx}
+	})
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+	conn, br := dialTestWS(t, ts.URL)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	expect := func(step, want string) {
+		t.Helper()
+		if msg := readTestWSMessage(t, br); !strings.Contains(msg.HTML, want) {
+			t.Fatalf("%s: expected %q, got %+v", step, want, msg)
+		}
+	}
+	expect("initial render", "show:false|secret:|ticks:0")
+
+	// Reveal the input, type into it, then hide it again.
+	sendTestWSMessage(t, conn, clientMessage{Type: "bind", Seq: 1, Binds: map[string]string{"show": "true"}})
+	expect("reveal", "show:true|secret:|ticks:0")
+	sendTestWSMessage(t, conn, clientMessage{Type: "bind", Seq: 2, Binds: map[string]string{"secret": "typed"}})
+	expect("type while visible", "show:true|secret:typed|ticks:0")
+	sendTestWSMessage(t, conn, clientMessage{Type: "bind", Seq: 3, Binds: map[string]string{"show": "false"}})
+	expect("hide", "show:false|secret:typed|ticks:0")
+
+	// Crafted payloads for the hidden input must not mutate it. A rejected bind renders the same
+	// HTML (no patch is sent), so each is followed by a tick event to observe the state.
+	for i, msg := range []clientMessage{
+		{Type: "bind", Seq: 4, Binds: map[string]string{"secret": "bind"}},
+		{Type: "recover", Binds: map[string]string{"secret": "recover"}},
+		{Type: "event", ID: "tick", Seq: 5, Binds: map[string]string{"secret": "event"}},
+	} {
+		sendTestWSMessage(t, conn, msg)
+		if msg.Type != "event" {
+			sendTestWSMessage(t, conn, clientMessage{Type: "event", ID: "tick"})
+		}
+		expect("crafted "+msg.Type, fmt.Sprintf("show:false|secret:typed|ticks:%d", i+1))
+	}
+}
+
+func TestWebSocketReconnectRecoverRestoresRevealedBinds(t *testing.T) {
+	app := New("HiddenBindRecover", func(ctx *goxrt.Context) goxrt.Component {
+		return &hiddenBindTestComp{ctx: ctx}
+	})
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	// The recovered checkbox reveals the secret input, so its recovered value is applied too.
+	conn, br := dialTestWSPath(t, ts.URL, "/_gox/ws?recover=1")
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	sendTestWSMessage(t, conn, clientMessage{
+		Type:  "recover",
+		Binds: map[string]string{"show": "true", "secret": "restored"},
+	})
+	if msg := readTestWSMessage(t, br); !strings.Contains(msg.HTML, "show:true|secret:restored|ticks:0") {
+		t.Fatalf("expected revealed bind to be recovered, got %+v", msg)
+	}
+
+	// A recovered value for an input that stays hidden is dropped.
+	conn2, br2 := dialTestWSPath(t, ts.URL, "/_gox/ws?recover=1")
+	defer conn2.Close()
+	_ = conn2.SetReadDeadline(time.Now().Add(5 * time.Second))
+	sendTestWSMessage(t, conn2, clientMessage{
+		Type:  "recover",
+		Binds: map[string]string{"show": "false", "secret": "crafted"},
+	})
+	if msg := readTestWSMessage(t, br2); !strings.Contains(msg.HTML, "show:false|secret:|ticks:0") {
+		t.Fatalf("expected hidden bind to be dropped on recover, got %+v", msg)
+	}
+}
+
 func rawWSUpgradeRequest(t *testing.T, tsURL, origin string) (net.Conn, string) {
 	t.Helper()
 	host := strings.TrimPrefix(tsURL, "http://")

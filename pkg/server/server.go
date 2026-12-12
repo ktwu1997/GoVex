@@ -785,9 +785,7 @@ func (s *wsSession) handleEvent(msg clientMessage) {
 	}
 
 	s.renderMu.Lock()
-	for k, v := range msg.Binds {
-		s.rtCtx.SetBind(k, v)
-	}
+	unapplied := s.applyBinds(msg.Binds)
 	s.renderMu.Unlock()
 
 	if msg.Seq > s.workerAppliedSeq {
@@ -796,6 +794,18 @@ func (s *wsSession) handleEvent(msg clientMessage) {
 	s.recordAck(msg.Seq)
 
 	if msg.Type == "recover" {
+		// Only inputs rendered in the latest pass accept binds. A recovered value can reveal another bound
+		// input (e.g. a checkbox gating a field), so re-render and retry until no further bind applies.
+		for len(unapplied) > 0 {
+			s.primeRender()
+			s.renderMu.Lock()
+			next := s.applyBinds(unapplied)
+			s.renderMu.Unlock()
+			if len(next) == len(unapplied) {
+				break
+			}
+			unapplied = next
+		}
 		s.pushPatch()
 		return
 	}
@@ -804,6 +814,21 @@ func (s *wsSession) handleEvent(msg clientMessage) {
 		args = []any{msg.Value}
 	}
 	s.rtCtx.Dispatch(msg.ID, args)
+}
+
+// applyBinds sets each bound field whose input was rendered in the latest pass and returns the binds
+// that were rejected. Callers must hold renderMu.
+func (s *wsSession) applyBinds(binds map[string]string) map[string]string {
+	var rejected map[string]string
+	for k, v := range binds {
+		if !s.rtCtx.SetBind(k, v) {
+			if rejected == nil {
+				rejected = make(map[string]string)
+			}
+			rejected[k] = v
+		}
+	}
+	return rejected
 }
 
 func (s *wsSession) setPendingNavigate(target string, replace bool) {

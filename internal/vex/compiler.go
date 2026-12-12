@@ -125,7 +125,7 @@ type compiler struct {
 	routerImportAlias string
 	evtCounter        int
 	childCounter      int
-	boundFields       map[string]bool
+	stateNames        map[string]bool
 	boolStates        map[string]bool
 	numericStates     map[string]string // bound state name -> "int" | "int64" | "float64"
 	resolvedImports   []resolvedGoxImport
@@ -182,7 +182,6 @@ func (c *compiler) compile() ([]byte, error) {
 		c.buf.Reset()
 		c.evtCounter = 0
 		c.childCounter = 0
-		c.boundFields = make(map[string]bool)
 		c.boolStates = make(map[string]bool)
 		c.numericStates = make(map[string]string)
 		if err := c.emitComponent(comp); err != nil {
